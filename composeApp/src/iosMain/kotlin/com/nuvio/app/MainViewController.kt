@@ -8,6 +8,7 @@ import com.nuvio.app.core.ui.LocalFold
 import com.nuvio.app.core.ui.LocalVerticalBarPadding
 import com.nuvio.app.core.ui.LocalVerticalBarWidth
 import com.nuvio.app.core.ui.NativeProfileSwitcherController
+import com.nuvio.app.features.aisubtitles.AiSubtitlePreferencesIos
 import com.nuvio.app.features.autosync.AutoSyncPreferencesIos
 import com.nuvio.app.navigation.AppRoute
 import platform.UIKit.UIColor
@@ -113,6 +114,7 @@ private fun nuvioComposeViewController(
     content: @androidx.compose.runtime.Composable () -> Unit,
 ): UIViewController {
     AutoSyncPreferencesIos.initialize()
+    AiSubtitlePreferencesIos.initialize() // AI subtitle translation hook
     return ComposeUIViewController(
         configure = { onFocusBehavior = OnFocusBehavior.DoNothing },
         content = {

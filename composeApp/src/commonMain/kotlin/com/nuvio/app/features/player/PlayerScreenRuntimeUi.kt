@@ -18,6 +18,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
@@ -635,6 +637,10 @@ private fun BoxScope.RenderPlaybackOverlays(
 
 @Composable
 private fun PlayerScreenRuntime.RenderPlayerModals(displayedPositionMs: Long) {
+    var pendingAiSubtitleRequest by remember { mutableStateOf<Pair<AiSubtitleSource, Boolean>?>(null) }
+    DisposableEffect(Unit) {
+        onDispose { AiSubtitleSession.stop() }
+    }
     PlayerChaptersPanel(
         visible = showChaptersPanel && chapters.isNotEmpty(),
         chapters = chapters,
@@ -703,6 +709,7 @@ private fun PlayerScreenRuntime.RenderPlayerModals(displayedPositionMs: Long) {
         selectedAddonSubtitle = selectedAddonSubtitle,
         subtitleAutoSyncState = subtitleAutoSyncState,
         onBuiltInSubtitleTrackSelected = { index ->
+            AiSubtitleSession.stop()
             if (serverSubtitleTracks.isNotEmpty() && index >= 0) {
                 selectServerSubtitleTrack(index)
             } else {
@@ -722,6 +729,7 @@ private fun PlayerScreenRuntime.RenderPlayerModals(displayedPositionMs: Long) {
             }
         },
         onAddonSubtitleSelected = { addon ->
+            AiSubtitleSession.stop()
             isUserExplicitSubtitleSelection = true
             selectedAddonSubtitleId = addon.selectionKey
             selectedSubtitleIndex = -1
@@ -744,6 +752,9 @@ private fun PlayerScreenRuntime.RenderPlayerModals(displayedPositionMs: Long) {
         onAutoSyncCueSelected = { cue -> applySubtitleAutoSyncCue(cue) },
         onAutoSyncReload = { loadSubtitleAutoSyncCues(force = true) },
         onSubtitleModalDismissed = { showSubtitleModal = false },
+        onAiTranslateRequested = { source, isSelected ->
+            pendingAiSubtitleRequest = source to isSelected
+        },
         showVideoSettingsModal = showVideoSettingsModal,
         playerSettings = playerSettingsUiState,
         onVideoSettingsChanged = {
@@ -882,6 +893,33 @@ private fun PlayerScreenRuntime.RenderPlayerModals(displayedPositionMs: Long) {
                 switchPlaybackEngine()
             },
             onDismiss = { showSwitchEngineConfirm = false },
+        )
+    }
+    Box(modifier = Modifier.fillMaxSize()) {
+        AiSubtitleStatusPill(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 20.dp, end = 20.dp)
+        )
+    }
+    pendingAiSubtitleRequest?.let { (source, isSelected) ->
+        AiSubtitleTranslationDialog(
+            source = source,
+            isSelected = isSelected,
+            analyze = { analyzeAiSubtitleTranslation(it) },
+            onConfirm = { plan ->
+                showSubtitleModal = false
+                startAiSubtitleTranslation(plan)
+            },
+            onDisableSubtitles = {
+                AiSubtitleSession.stop()
+                isUserExplicitSubtitleSelection = true
+                selectedSubtitleIndex = -1
+                selectedAddonSubtitleId = null
+                useCustomSubtitles = false
+                playerController?.clearExternalSubtitleAndSelect(-1)
+            },
+            onDismiss = { pendingAiSubtitleRequest = null },
         )
     }
 }

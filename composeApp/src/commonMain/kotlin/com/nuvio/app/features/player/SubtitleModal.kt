@@ -3,8 +3,10 @@ package com.nuvio.app.features.player
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -86,6 +88,7 @@ fun SubtitleModal(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     supportsAssStyleCustomization: Boolean = false,
+    onAiTranslateRequested: ((AiSubtitleSource, Boolean) -> Unit)? = null,
 ) {
     val effectiveSelectedAddonSubtitle = selectedAddonSubtitle
         ?: addonSubtitles.findSelectedAddon(selectedAddonSubtitleId)
@@ -279,6 +282,17 @@ fun SubtitleModal(
                                                     }
                                                 }
                                             },
+                                            onLongClick = if (onAiTranslateRequested != null &&
+                                                com.nuvio.app.features.aisubtitles.AiSubtitlePreferencesRepository.current().enabled
+                                            ) {
+                                                {
+                                                    val source = when (option) {
+                                                        is SubtitleSelectionOption.BuiltIn -> AiSubtitleSource.BuiltIn(option.track)
+                                                        is SubtitleSelectionOption.Addon -> AiSubtitleSource.Addon(option.subtitle)
+                                                    }
+                                                    onAiTranslateRequested(source, option.id == selectedOptionId)
+                                                }
+                                            } else null,
                                         )
                                     }
                                 }
@@ -403,11 +417,13 @@ private fun SubtitleLanguageRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SubtitleOptionRow(
     option: SubtitleSelectionOption,
     selected: Boolean,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val tokens = MaterialTheme.nuvio
     val sourceLabel: String
@@ -444,7 +460,13 @@ private fun SubtitleOptionRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) tokens.colors.accent else Color.Transparent)
-            .clickableIncludingFlingStop(onClick = onClick)
+            .let { mod ->
+                if (onLongClick != null) {
+                    mod.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                } else {
+                    mod.clickableIncludingFlingStop(onClick = onClick)
+                }
+            }
             .padding(horizontal = 12.dp, vertical = 9.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,

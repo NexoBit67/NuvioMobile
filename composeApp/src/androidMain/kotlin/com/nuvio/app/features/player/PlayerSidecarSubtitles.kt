@@ -132,7 +132,11 @@ internal class SidecarSubtitleController(
         sidecarSubtitleJob = scope.launch(Dispatchers.Main.immediate) {
             try {
                 val rawBody = rawBodyLoader?.invoke() ?: withContext(Dispatchers.IO) {
-                    httpGetTextWithHeaders(url = url, headers = headers)
+                    if (url.startsWith("file://", ignoreCase = true)) {
+                        java.io.File(java.net.URI(url)).readText(Charsets.UTF_8)
+                    } else {
+                        httpGetTextWithHeaders(url = url, headers = headers)
+                    }
                 }
                 if (!isCurrent()) return@launch
 

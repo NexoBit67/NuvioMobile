@@ -130,6 +130,11 @@ internal fun PlaybackSubtitleSettings(
             }
         }
 
+        AiSubtitlePlaybackSettingsSection(
+            isTablet = isTablet,
+            enabled = !settings.externalPlayerEnabled,
+        )
+
         SettingsSection(
             title = stringResource(Res.string.settings_playback_section_subtitle_rendering),
             isTablet = isTablet,
