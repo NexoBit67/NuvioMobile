@@ -2,6 +2,7 @@ package com.nuvio.app.features.aisubtitles
 
 import com.nuvio.app.core.network.createApiHttpClient
 import io.ktor.client.HttpClient
+import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -75,6 +76,30 @@ class AiTranslationClient(
 
     suspend fun testConnection(config: AiClientConfig): Result<String> = runCatching {
         complete(config, "Reply with the single word OK.", "Say OK").trim().take(40)
+    }
+
+    suspend fun fetchLatestModels(config: AiClientConfig, limit: Int = 4): Result<List<AiModelPreset>> = runCatching {
+        val base = config.baseUrl.trimEnd('/')
+        val response = httpClient.get("$base/models") {
+            when (config.provider) {
+                AiProvider.GEMINI -> header("x-goog-api-key", config.apiKey)
+                AiProvider.ANTHROPIC -> {
+                    header("x-api-key", config.apiKey)
+                    header("anthropic-version", "2023-06-01")
+                }
+                else -> header("Authorization", "Bearer ${config.apiKey}")
+            }
+        }
+        val body = response.bodyAsText()
+        if (!response.status.isSuccess()) {
+            throw AiTranslationException(
+                "HTTP ${response.status.value}: ${extractErrorMessage(body)}",
+                httpCode = response.status.value
+            )
+        }
+        val models = AiSubtitleModels.selectTopLatestModels(config.provider, body, limit)
+        if (models.isEmpty()) throw AiTranslationException("No compatible text models returned")
+        models
     }
 
     private suspend fun complete(config: AiClientConfig, system: String, user: String): String {

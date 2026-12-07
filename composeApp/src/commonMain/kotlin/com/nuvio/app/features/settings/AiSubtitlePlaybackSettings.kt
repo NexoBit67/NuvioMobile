@@ -62,6 +62,8 @@ internal fun AiSubtitlePlaybackSettingsSection(
     var activeDialog by remember { mutableStateOf<MobileAiSettingsDialog?>(null) }
     var testStatus by remember { mutableStateOf<String?>(null) }
     var testing by remember { mutableStateOf(false) }
+    var refreshModelsStatus by remember { mutableStateOf<String?>(null) }
+    var refreshingModels by remember { mutableStateOf(false) }
     var cacheStatus by remember { mutableStateOf<String?>(null) }
 
     SettingsSection(
@@ -129,8 +131,12 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     )
                 }
 
-                val preset = AiSubtitleModels.findPreset(settings.provider, settings.modelId)
-                val modelLabel = preset?.label ?: settings.modelId.ifBlank { stringResource(Res.string.ai_sub_not_set) }
+                val effectiveModels = settings.liveModels.ifEmpty { AiSubtitleModels.presetsFor(settings.provider) }.take(4)
+                val isFav = settings.favoriteModels.any { it.equals(settings.modelId, ignoreCase = true) }
+                val preset = effectiveModels.firstOrNull { it.id.equals(settings.modelId, ignoreCase = true) }
+                    ?: AiSubtitleModels.findPreset(settings.provider, settings.modelId)
+                val rawModelLabel = preset?.label ?: settings.modelId.ifBlank { stringResource(Res.string.ai_sub_not_set) }
+                val modelLabel = if (isFav && settings.modelId.isNotBlank()) "★ $rawModelLabel" else rawModelLabel
                 SettingsGroupDivider(isTablet = isTablet)
                 SettingsNavigationRow(
                     title = stringResource(Res.string.ai_sub_model_title),
@@ -138,10 +144,64 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     enabled = enabled,
                     isTablet = isTablet,
                     onClick = {
-                        activeDialog = if (AiSubtitleModels.presetsFor(settings.provider).isEmpty()) {
+                        activeDialog = if (effectiveModels.isEmpty() && settings.favoriteModels.isEmpty()) {
                             MobileAiSettingsDialog.CUSTOM_MODEL
                         } else {
                             MobileAiSettingsDialog.MODEL
+                        }
+                    },
+                )
+
+                if (settings.modelId.isNotBlank()) {
+                    SettingsGroupDivider(isTablet = isTablet)
+                    SettingsSwitchRow(
+                        title = stringResource(Res.string.ai_sub_favorite_model_title),
+                        description = stringResource(Res.string.ai_sub_favorite_model_desc),
+                        checked = isFav,
+                        enabled = enabled,
+                        isTablet = isTablet,
+                        onCheckedChange = { AiSubtitlePreferencesRepository.toggleFavoriteModel(settings.modelId) },
+                    )
+                }
+
+                val refreshDescDefault = stringResource(Res.string.ai_sub_refresh_models_desc)
+                val refreshingLabel = stringResource(Res.string.ai_sub_refreshing_models)
+                val refreshMissing = stringResource(Res.string.ai_sub_not_configured)
+                val refreshOkPrefix = stringResource(Res.string.ai_sub_refresh_models_success_prefix)
+                val refreshFailPrefix = stringResource(Res.string.ai_sub_refresh_models_failed_prefix)
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsNavigationRow(
+                    title = stringResource(Res.string.ai_sub_refresh_models_title),
+                    description = when {
+                        refreshingModels -> refreshingLabel
+                        refreshModelsStatus != null -> refreshModelsStatus!!
+                        settings.liveModels.isNotEmpty() -> stringResource(Res.string.ai_sub_models_live_badge)
+                        else -> refreshDescDefault
+                    },
+                    enabled = enabled && !refreshingModels,
+                    isTablet = isTablet,
+                    onClick = {
+                        val key = AiSubtitlePreferencesRepository.getApiKey(settings.provider)
+                        val baseUrl = AiSubtitlePreferencesRepository.baseUrlFor(settings)
+                        if (key.isNullOrBlank() || baseUrl.isBlank()) {
+                            refreshModelsStatus = refreshMissing
+                            return@SettingsNavigationRow
+                        }
+                        refreshingModels = true
+                        refreshModelsStatus = null
+                        scope.launch {
+                            val res = AiTranslationClient().fetchLatestModels(
+                                AiClientConfig(settings.provider, key, settings.modelId, baseUrl),
+                                limit = 4
+                            )
+                            refreshingModels = false
+                            refreshModelsStatus = res.fold(
+                                onSuccess = { models ->
+                                    AiSubtitlePreferencesRepository.setLiveModels(settings.provider, models)
+                                    "$refreshOkPrefix ${models.size}"
+                                },
+                                onFailure = { "$refreshFailPrefix ${it.message ?: ""}".trim() }
+                            )
                         }
                     },
                 )
@@ -317,21 +377,39 @@ internal fun AiSubtitlePlaybackSettingsSection(
             }
         }
         MobileAiSettingsDialog.MODEL -> {
-            val presets = AiSubtitleModels.presetsFor(settings.provider)
+            val newestFour = settings.liveModels.ifEmpty { AiSubtitleModels.presetsFor(settings.provider) }.take(4)
+            val favLower = settings.favoriteModels.map { it.lowercase() }.toSet()
             val customLabel = stringResource(Res.string.ai_sub_model_custom)
+            val favBadge = stringResource(Res.string.ai_sub_favorite_badge)
+            val listedLower = (settings.favoriteModels.map { it.lowercase() } + newestFour.map { it.id.lowercase() }).toSet()
             DialogSurface(
                 onDismissRequest = { activeDialog = null },
                 title = stringResource(Res.string.ai_sub_model_title),
             ) {
                 Column(
-                    modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                    modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    presets.forEach { preset ->
+                    settings.favoriteModels.forEach { favId ->
+                        val known = newestFour.firstOrNull { it.id.equals(favId, ignoreCase = true) }
+                            ?: AiSubtitleModels.findPreset(settings.provider, favId)
+                        val (inP, outP) = if (known != null) known.inputPerMillion to known.outputPerMillion
+                        else AiSubtitleModels.pricingFor(settings.provider, favId)
+                        DialogOption(
+                            text = "★ ${known?.label ?: favId}",
+                            description = "$favBadge · \$${inP} / \$${outP} per 1M tokens",
+                            selected = settings.modelId.equals(favId, ignoreCase = true),
+                            onClick = {
+                                AiSubtitlePreferencesRepository.setModel(favId)
+                                activeDialog = null
+                            },
+                        )
+                    }
+                    newestFour.filterNot { it.id.lowercase() in favLower }.forEach { preset ->
                         DialogOption(
                             text = preset.label,
                             description = "\$${preset.inputPerMillion} / \$${preset.outputPerMillion} per 1M tokens",
-                            selected = settings.modelId == preset.id,
+                            selected = settings.modelId.equals(preset.id, ignoreCase = true),
                             onClick = {
                                 AiSubtitlePreferencesRepository.setModel(preset.id)
                                 activeDialog = null
@@ -340,7 +418,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     }
                     DialogOption(
                         text = customLabel,
-                        selected = presets.none { it.id == settings.modelId },
+                        selected = settings.modelId.lowercase() !in listedLower,
                         onClick = { activeDialog = MobileAiSettingsDialog.CUSTOM_MODEL },
                     )
                 }

@@ -12,6 +12,8 @@ data class AiSubtitleSettings(
     val targetLanguage: String = AiSubtitleModels.AUTO_LANGUAGE,
     val mode: AiTranslationMode = AiTranslationMode.FULL,
     val providersWithKey: Set<AiProvider> = emptySet(),
+    val favoriteModels: List<String> = emptyList(),
+    val liveModels: List<AiModelPreset> = emptyList(),
 ) {
     val hasKeyForProvider: Boolean get() = provider in providersWithKey
     val isReady: Boolean
@@ -48,6 +50,8 @@ internal object AiSubtitlePreferencesRepository {
     private const val KEY_TARGET_LANGUAGE = "ai_sub_target_language"
     private const val KEY_MODE = "ai_sub_mode"
     private const val KEY_SECRET_PREFIX = "ai_sub_key_"
+    private const val KEY_FAVORITES_PREFIX = "ai_sub_favorites_"
+    private const val KEY_LIVE_MODELS_PREFIX = "ai_sub_live_models_"
 
     private var storage: AiSubtitlePlatformStorage? = null
     private var loaded = false
@@ -73,6 +77,27 @@ internal object AiSubtitlePreferencesRepository {
         val s = storage ?: return
         val provider = AiProvider.fromId(s.getString(KEY_PROVIDER))
         val withKey = AiProvider.entries.filter { s.hasSecret(KEY_SECRET_PREFIX + it.id) }.toSet()
+        val favs = s.getString(KEY_FAVORITES_PREFIX + provider.id)
+            .orEmpty()
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+        val live = s.getString(KEY_LIVE_MODELS_PREFIX + provider.id)
+            .orEmpty()
+            .split('\n')
+            .mapNotNull { line ->
+                val parts = line.split('\t')
+                if (parts.size < 4 || parts[0].isBlank()) null
+                else AiModelPreset(
+                    provider = provider,
+                    id = parts[0],
+                    label = parts[1].ifBlank { parts[0] },
+                    inputPerMillion = parts[2].toDoubleOrNull() ?: 0.50,
+                    outputPerMillion = parts[3].toDoubleOrNull() ?: 2.0,
+                )
+            }
+            .take(4)
         _settings.value = AiSubtitleSettings(
             enabled = s.getBoolean(KEY_ENABLED, false),
             provider = provider,
@@ -82,6 +107,8 @@ internal object AiSubtitlePreferencesRepository {
             targetLanguage = s.getString(KEY_TARGET_LANGUAGE) ?: AiSubtitleModels.AUTO_LANGUAGE,
             mode = AiTranslationMode.fromId(s.getString(KEY_MODE)),
             providersWithKey = withKey,
+            favoriteModels = favs,
+            liveModels = live,
         )
     }
 
@@ -118,6 +145,30 @@ internal object AiSubtitlePreferencesRepository {
 
     fun setMode(mode: AiTranslationMode) {
         storage?.putString(KEY_MODE, mode.id)
+        reload()
+    }
+
+    fun toggleFavoriteModel(modelId: String): Boolean {
+        val trimmed = modelId.trim()
+        if (trimmed.isEmpty()) return false
+        val provider = current().provider
+        val existing = current().favoriteModels
+        val already = existing.any { it.equals(trimmed, ignoreCase = true) }
+        val updated = if (already) {
+            existing.filterNot { it.equals(trimmed, ignoreCase = true) }
+        } else {
+            (listOf(trimmed) + existing).take(12)
+        }
+        storage?.putString(KEY_FAVORITES_PREFIX + provider.id, updated.joinToString("\n"))
+        reload()
+        return !already
+    }
+
+    fun setLiveModels(provider: AiProvider, models: List<AiModelPreset>) {
+        val encoded = models.take(4).joinToString("\n") {
+            "${it.id}\t${it.label.replace('\t', ' ')}\t${it.inputPerMillion}\t${it.outputPerMillion}"
+        }
+        storage?.putString(KEY_LIVE_MODELS_PREFIX + provider.id, encoded)
         reload()
     }
 
