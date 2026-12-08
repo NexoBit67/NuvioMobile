@@ -103,6 +103,24 @@ class AiTranslationClient(
     }
 
     private suspend fun complete(config: AiClientConfig, system: String, user: String): String {
+        val useTemperature = supportsCustomTemperature(config.modelId)
+        return try {
+            executeComplete(config, system, user, includeTemperature = useTemperature)
+        } catch (e: AiTranslationException) {
+            if (useTemperature && isUnsupportedTemperatureError(e)) {
+                executeComplete(config, system, user, includeTemperature = false)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun executeComplete(
+        config: AiClientConfig,
+        system: String,
+        user: String,
+        includeTemperature: Boolean
+    ): String {
         val base = config.baseUrl.trimEnd('/')
         val response = try {
             when (config.provider) {
@@ -118,7 +136,7 @@ class AiTranslationClient(
                             })
                         }
                         putJsonObject("generationConfig") {
-                            put("temperature", 0.2)
+                            if (includeTemperature) put("temperature", 0.2)
                             put("responseMimeType", "application/json")
                         }
                     }
@@ -132,7 +150,7 @@ class AiTranslationClient(
                     val payload = buildJsonObject {
                         put("model", config.modelId)
                         put("max_tokens", 8192)
-                        put("temperature", 0.2)
+                        if (includeTemperature) put("temperature", 0.2)
                         put("system", system)
                         putJsonArray("messages") {
                             add(buildJsonObject { put("role", "user"); put("content", user) })
@@ -148,7 +166,7 @@ class AiTranslationClient(
                 AiProvider.OPENAI, AiProvider.OPENROUTER, AiProvider.CUSTOM -> {
                     val payload = buildJsonObject {
                         put("model", config.modelId)
-                        put("temperature", 0.2)
+                        if (includeTemperature) put("temperature", 0.2)
                         putJsonArray("messages") {
                             add(buildJsonObject { put("role", "system"); put("content", system) })
                             add(buildJsonObject { put("role", "user"); put("content", user) })
@@ -215,6 +233,20 @@ class AiTranslationClient(
         private const val MAX_ATTEMPTS = 3
         private const val RETRY_DELAY_MS = 1_200L
         private val RETRYABLE_CODES = setOf(408, 429, 500, 502, 503, 504, 529)
+        private val FIXED_TEMPERATURE_PREFIXES = listOf("gpt-5", "o1", "o3", "o4")
+
+        internal fun supportsCustomTemperature(modelId: String): Boolean {
+            val normalized = modelId.trim().lowercase()
+            if (normalized.isEmpty()) return true
+            val bare = normalized.substringAfterLast('/')
+            return FIXED_TEMPERATURE_PREFIXES.none { prefix ->
+                bare == prefix ||
+                    (bare.startsWith(prefix) && bare[prefix.length] in charArrayOf('.', '-', '_'))
+            }
+        }
+
+        internal fun isUnsupportedTemperatureError(error: AiTranslationException): Boolean =
+            error.httpCode == 400 && error.message?.contains("temperature", ignoreCase = true) == true
 
         private val sharedHttpClient: HttpClient by lazy { createApiHttpClient() }
 
