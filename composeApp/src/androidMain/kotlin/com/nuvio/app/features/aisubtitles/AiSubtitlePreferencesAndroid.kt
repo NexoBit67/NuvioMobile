@@ -96,7 +96,7 @@ internal object AiSubtitlePreferencesAndroid {
                         liveDir.mkdirs()
                         val file = File(liveDir, name)
                         file.writeText(srtContent, Charsets.UTF_8)
-                        file.toURI().toString()
+                        "file://${file.absolutePath}"
                     }.getOrNull()
             }
         )

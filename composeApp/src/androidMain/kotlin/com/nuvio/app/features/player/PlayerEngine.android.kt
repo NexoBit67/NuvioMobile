@@ -2409,7 +2409,12 @@ private class NuvioLibmpvView(
             }
 
             override fun setSubtitleUri(url: String) {
-                executeMpv { mpv.command("sub-add", url, "select") }
+                val resolved = if (url.startsWith("file:", ignoreCase = true)) {
+                    runCatching { java.io.File(java.net.URI(url)).absolutePath }.getOrDefault(url)
+                } else {
+                    url
+                }
+                executeMpv { mpv.command("sub-add", resolved, "select") }
             }
 
             override fun clearExternalSubtitle() {
