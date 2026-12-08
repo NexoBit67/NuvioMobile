@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 data class AiSubtitleSettings(
     val enabled: Boolean = false,
+    val cloudUploadEnabled: Boolean = true,
     val provider: AiProvider = AiProvider.GEMINI,
     val modelId: String = AiSubtitleModels.defaultModelFor(AiProvider.GEMINI),
     val customBaseUrl: String = "",
@@ -44,6 +45,7 @@ internal interface AiSubtitlePlatformStorage {
  */
 internal object AiSubtitlePreferencesRepository {
     private const val KEY_ENABLED = "ai_sub_enabled"
+    private const val KEY_CLOUD_UPLOAD = "ai_sub_cloud_upload_enabled"
     private const val KEY_PROVIDER = "ai_sub_provider"
     private const val KEY_MODEL_PREFIX = "ai_sub_model_"
     private const val KEY_CUSTOM_BASE_URL = "ai_sub_custom_base_url"
@@ -100,6 +102,7 @@ internal object AiSubtitlePreferencesRepository {
             .take(4)
         _settings.value = AiSubtitleSettings(
             enabled = s.getBoolean(KEY_ENABLED, false),
+            cloudUploadEnabled = s.getBoolean(KEY_CLOUD_UPLOAD, true),
             provider = provider,
             modelId = s.getString(KEY_MODEL_PREFIX + provider.id)
                 ?: AiSubtitleModels.defaultModelFor(provider),
@@ -119,6 +122,11 @@ internal object AiSubtitlePreferencesRepository {
 
     fun setEnabled(enabled: Boolean) {
         storage?.putBoolean(KEY_ENABLED, enabled)
+        reload()
+    }
+
+    fun setCloudUploadEnabled(enabled: Boolean) {
+        storage?.putBoolean(KEY_CLOUD_UPLOAD, enabled)
         reload()
     }
 

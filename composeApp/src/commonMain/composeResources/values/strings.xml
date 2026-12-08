@@ -2665,6 +2665,8 @@
     <string name="ai_sub_mode_desc">Full translates in background; Windowed translates only 3-minute windows ahead of playback</string>
     <string name="ai_sub_mode_full">Full subtitle in background</string>
     <string name="ai_sub_mode_windowed">While watching (rolling windows)</string>
+    <string name="ai_sub_cloud_upload_title">Auto-save to Cloud Addon</string>
+    <string name="ai_sub_cloud_upload_desc">Upload finished AI subtitles to your personal Supabase cloud addon for all your devices</string>
     <string name="ai_sub_test_title">Test AI connection</string>
     <string name="ai_sub_test_desc">Send a tiny test request to verify your API key and model</string>
     <string name="ai_sub_testing">Testing…</string>

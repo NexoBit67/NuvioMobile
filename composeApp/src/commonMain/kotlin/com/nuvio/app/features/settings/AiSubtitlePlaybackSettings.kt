@@ -224,6 +224,16 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     onClick = { activeDialog = MobileAiSettingsDialog.MODE },
                 )
 
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsSwitchRow(
+                    title = stringResource(Res.string.ai_sub_cloud_upload_title),
+                    description = stringResource(Res.string.ai_sub_cloud_upload_desc),
+                    checked = settings.cloudUploadEnabled,
+                    enabled = enabled,
+                    isTablet = isTablet,
+                    onCheckedChange = AiSubtitlePreferencesRepository::setCloudUploadEnabled,
+                )
+
                 val testDescDefault = stringResource(Res.string.ai_sub_test_desc)
                 val testingLabel = stringResource(Res.string.ai_sub_testing)
                 val testMissing = stringResource(Res.string.ai_sub_not_configured)

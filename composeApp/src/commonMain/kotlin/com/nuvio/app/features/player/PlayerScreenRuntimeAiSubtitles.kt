@@ -8,6 +8,7 @@ import com.nuvio.app.features.aisubtitles.AiProvider
 import com.nuvio.app.features.aisubtitles.AiRtlFormatter
 import com.nuvio.app.features.aisubtitles.AiSourceCue
 import com.nuvio.app.features.aisubtitles.AiSubtitleCache
+import com.nuvio.app.features.aisubtitles.AiSubtitleCloudUploader
 import com.nuvio.app.features.aisubtitles.AiSubtitleModels
 import com.nuvio.app.features.aisubtitles.AiSubtitlePreferencesRepository
 import com.nuvio.app.features.aisubtitles.AiTargetLanguage
@@ -256,9 +257,34 @@ internal fun PlayerScreenRuntime.startAiSubtitleTranslation(plan: AiTranslationP
             AiSubtitleSession.activeSyntheticSelectionKey == syntheticKey &&
                 (!published || selectedAddonSubtitleId == syntheticKey)
 
+        fun triggerCloudUpload() {
+            val snapshotCues = cues
+            val snapshotTranslated = translated.toMap()
+            if (snapshotTranslated.isEmpty()) return
+            val total = if (plan.isLiveEmbedded) plan.totalCues.coerceAtLeast(snapshotCues.size) else snapshotCues.size
+            val resolvedMediaId = videoId?.takeIf { it.isNotBlank() } ?: parentMetaId
+            val resolvedType = contentType?.takeIf { it.isNotBlank() } ?: parentMetaType
+            scope.launch {
+                AiSubtitleCloudUploader.uploadIfEnabled(
+                    mediaId = resolvedMediaId,
+                    contentType = resolvedType,
+                    season = seasonNumber,
+                    episode = episodeNumber,
+                    targetLanguage = plan.target,
+                    sourceKey = plan.cacheKey,
+                    modelId = plan.modelId,
+                    title = titleHint,
+                    cues = snapshotCues,
+                    translated = snapshotTranslated,
+                    totalCount = total,
+                )
+            }
+        }
+
         publishStatus(running = true)
         if (translated.isNotEmpty()) publish()
 
+        var lastUploadedCount = 0
         var consecutiveErrors = 0
         while (isActive && stillSelected()) {
             if (plan.isLiveEmbedded) {
@@ -275,6 +301,10 @@ internal fun PlayerScreenRuntime.startAiSubtitleTranslation(plan: AiTranslationP
                 )
             if (shouldWait) {
                 if (dirty) publish()
+                if (translated.size > lastUploadedCount) {
+                    lastUploadedCount = translated.size
+                    triggerCloudUpload()
+                }
                 if (!plan.isLiveEmbedded && plan.mode == AiTranslationMode.FULL && nextBatch == null) {
                     publishStatus(running = false)
                     break

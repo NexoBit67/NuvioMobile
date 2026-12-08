@@ -2624,6 +2624,8 @@ Therefore, duplicate the values-he directory as values-iw. Keep both directories
     <string name="ai_sub_mode_desc">מלא מתרגם הכל ברקע; חלונות מתרגם רק 3 דקות קדימה תוך כדי צפייה</string>
     <string name="ai_sub_mode_full">תרגום מלא ברקע</string>
     <string name="ai_sub_mode_windowed">תרגום תוך כדי צפייה (חלונות)</string>
+    <string name="ai_sub_cloud_upload_title">שמירה אוטומטית לתוסף בענן</string>
+    <string name="ai_sub_cloud_upload_desc">העלאה אוטומטית של כתוביות שתורגמו לתוסף ה-Supabase הפרטי שלך לכל המכשירים</string>
     <string name="ai_sub_test_title">בדיקת חיבור AI</string>
     <string name="ai_sub_test_desc">שלח בקשת בדיקה קטנה לאימות המפתח והמודל</string>
     <string name="ai_sub_testing">בודק…</string>
