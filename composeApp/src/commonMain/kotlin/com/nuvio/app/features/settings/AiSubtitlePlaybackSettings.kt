@@ -26,6 +26,7 @@ import com.nuvio.app.core.ui.DialogSurface
 import com.nuvio.app.features.aisubtitles.AiClientConfig
 import com.nuvio.app.features.aisubtitles.AiProvider
 import com.nuvio.app.features.aisubtitles.AiSubtitleCache
+import com.nuvio.app.features.aisubtitles.AiSubtitleEncryptedVault
 import com.nuvio.app.features.aisubtitles.AiSubtitleModels
 import com.nuvio.app.features.aisubtitles.AiSubtitlePreferencesRepository
 import com.nuvio.app.features.aisubtitles.AiTranslationClient
@@ -40,8 +41,11 @@ private enum class MobileAiSettingsDialog {
     CUSTOM_BASE_URL,
     MODEL,
     CUSTOM_MODEL,
+    EDIT_PRICE,
     TARGET_LANGUAGE,
     MODE,
+    VAULT_SAVE,
+    VAULT_RESTORE,
 }
 
 /**
@@ -60,10 +64,13 @@ internal fun AiSubtitlePlaybackSettingsSection(
     }.collectAsStateWithLifecycle()
 
     var activeDialog by remember { mutableStateOf<MobileAiSettingsDialog?>(null) }
+    var modelsExpanded by remember { mutableStateOf(false) }
     var testStatus by remember { mutableStateOf<String?>(null) }
     var testing by remember { mutableStateOf(false) }
     var refreshModelsStatus by remember { mutableStateOf<String?>(null) }
     var refreshingModels by remember { mutableStateOf(false) }
+    var vaultStatus by remember { mutableStateOf<String?>(null) }
+    var vaultBusy by remember { mutableStateOf(false) }
     var cacheStatus by remember { mutableStateOf<String?>(null) }
 
     SettingsSection(
@@ -131,12 +138,13 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     )
                 }
 
-                val effectiveModels = settings.liveModels.ifEmpty { AiSubtitleModels.presetsFor(settings.provider) }.take(4)
+                val effectiveModels = settings.liveModels.ifEmpty { AiSubtitleModels.presetsFor(settings.provider) }
                 val isFav = settings.favoriteModels.any { it.equals(settings.modelId, ignoreCase = true) }
                 val preset = effectiveModels.firstOrNull { it.id.equals(settings.modelId, ignoreCase = true) }
                     ?: AiSubtitleModels.findPreset(settings.provider, settings.modelId)
                 val rawModelLabel = preset?.label ?: settings.modelId.ifBlank { stringResource(Res.string.ai_sub_not_set) }
                 val modelLabel = if (isFav && settings.modelId.isNotBlank()) "★ $rawModelLabel" else rawModelLabel
+                val (activeInPrice, activeOutPrice) = AiSubtitleModels.pricingFor(settings.provider, settings.modelId)
                 SettingsGroupDivider(isTablet = isTablet)
                 SettingsNavigationRow(
                     title = stringResource(Res.string.ai_sub_model_title),
@@ -144,6 +152,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     enabled = enabled,
                     isTablet = isTablet,
                     onClick = {
+                        modelsExpanded = false
                         activeDialog = if (effectiveModels.isEmpty() && settings.favoriteModels.isEmpty()) {
                             MobileAiSettingsDialog.CUSTOM_MODEL
                         } else {
@@ -162,6 +171,15 @@ internal fun AiSubtitlePlaybackSettingsSection(
                         isTablet = isTablet,
                         onCheckedChange = { AiSubtitlePreferencesRepository.toggleFavoriteModel(settings.modelId) },
                     )
+
+                    SettingsGroupDivider(isTablet = isTablet)
+                    SettingsNavigationRow(
+                        title = stringResource(Res.string.ai_sub_edit_price_title),
+                        description = "\$${activeInPrice} / \$${activeOutPrice} per 1M tokens",
+                        enabled = enabled,
+                        isTablet = isTablet,
+                        onClick = { activeDialog = MobileAiSettingsDialog.EDIT_PRICE },
+                    )
                 }
 
                 val refreshDescDefault = stringResource(Res.string.ai_sub_refresh_models_desc)
@@ -175,7 +193,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     description = when {
                         refreshingModels -> refreshingLabel
                         refreshModelsStatus != null -> refreshModelsStatus!!
-                        settings.liveModels.isNotEmpty() -> stringResource(Res.string.ai_sub_models_live_badge)
+                        settings.liveModels.isNotEmpty() -> "Live (${settings.liveModels.size})"
                         else -> refreshDescDefault
                     },
                     enabled = enabled && !refreshingModels,
@@ -192,7 +210,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                         scope.launch {
                             val res = AiTranslationClient().fetchLatestModels(
                                 AiClientConfig(settings.provider, key, settings.modelId, baseUrl),
-                                limit = 4
+                                limit = 40
                             )
                             refreshingModels = false
                             refreshModelsStatus = res.fold(
@@ -232,6 +250,25 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     enabled = enabled,
                     isTablet = isTablet,
                     onCheckedChange = AiSubtitlePreferencesRepository::setCloudUploadEnabled,
+                )
+
+                val vaultBusyLabel = stringResource(Res.string.ai_sub_vault_busy)
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsNavigationRow(
+                    title = stringResource(Res.string.ai_sub_vault_save_title),
+                    description = if (vaultBusy) vaultBusyLabel else (vaultStatus ?: stringResource(Res.string.ai_sub_vault_save_desc)),
+                    enabled = enabled && !vaultBusy,
+                    isTablet = isTablet,
+                    onClick = { activeDialog = MobileAiSettingsDialog.VAULT_SAVE },
+                )
+
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsNavigationRow(
+                    title = stringResource(Res.string.ai_sub_vault_restore_title),
+                    description = if (vaultBusy) vaultBusyLabel else stringResource(Res.string.ai_sub_vault_restore_desc),
+                    enabled = enabled && !vaultBusy,
+                    isTablet = isTablet,
+                    onClick = { activeDialog = MobileAiSettingsDialog.VAULT_RESTORE },
                 )
 
                 val testDescDefault = stringResource(Res.string.ai_sub_test_desc)
@@ -387,24 +424,34 @@ internal fun AiSubtitlePlaybackSettingsSection(
             }
         }
         MobileAiSettingsDialog.MODEL -> {
-            val newestFour = settings.liveModels.ifEmpty { AiSubtitleModels.presetsFor(settings.provider) }.take(4)
+            val mergedModels = buildList {
+                val seen = HashSet<String>()
+                for (m in settings.liveModels + AiSubtitleModels.presetsFor(settings.provider)) {
+                    if (seen.add(m.id.lowercase())) add(m)
+                }
+            }
             val favLower = settings.favoriteModels.map { it.lowercase() }.toSet()
+            val nonFav = mergedModels.filterNot { it.id.lowercase() in favLower }
+            val visible = if (modelsExpanded) nonFav else nonFav.take(4)
+            val hiddenCount = (nonFav.size - visible.size).coerceAtLeast(0)
             val customLabel = stringResource(Res.string.ai_sub_model_custom)
             val favBadge = stringResource(Res.string.ai_sub_favorite_badge)
-            val listedLower = (settings.favoriteModels.map { it.lowercase() } + newestFour.map { it.id.lowercase() }).toSet()
+            val seeMoreLabel = stringResource(Res.string.ai_sub_see_more_models, hiddenCount)
+            val listedLower = (settings.favoriteModels.map { it.lowercase() } + visible.map { it.id.lowercase() }).toSet()
             DialogSurface(
                 onDismissRequest = { activeDialog = null },
                 title = stringResource(Res.string.ai_sub_model_title),
             ) {
                 Column(
-                    modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
+                    modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     settings.favoriteModels.forEach { favId ->
-                        val known = newestFour.firstOrNull { it.id.equals(favId, ignoreCase = true) }
-                            ?: AiSubtitleModels.findPreset(settings.provider, favId)
-                        val (inP, outP) = if (known != null) known.inputPerMillion to known.outputPerMillion
-                        else AiSubtitleModels.pricingFor(settings.provider, favId)
+                        val known = mergedModels.firstOrNull { it.id.equals(favId, ignoreCase = true) }
+                        val customOverride = settings.customPrices[AiSubtitlePreferencesRepository.priceKey(settings.provider, favId)]
+                        val (inP, outP) = customOverride
+                            ?: known?.let { it.inputPerMillion to it.outputPerMillion }
+                            ?: AiSubtitleModels.pricingFor(settings.provider, favId)
                         DialogOption(
                             text = "★ ${known?.label ?: favId}",
                             description = "$favBadge · \$${inP} / \$${outP} per 1M tokens",
@@ -415,10 +462,13 @@ internal fun AiSubtitlePlaybackSettingsSection(
                             },
                         )
                     }
-                    newestFour.filterNot { it.id.lowercase() in favLower }.forEach { preset ->
+                    visible.forEach { preset ->
+                        val customOverride = settings.customPrices[AiSubtitlePreferencesRepository.priceKey(settings.provider, preset.id)]
+                        val inP = customOverride?.first ?: preset.inputPerMillion
+                        val outP = customOverride?.second ?: preset.outputPerMillion
                         DialogOption(
                             text = preset.label,
-                            description = "\$${preset.inputPerMillion} / \$${preset.outputPerMillion} per 1M tokens",
+                            description = "\$${inP} / \$${outP} per 1M tokens",
                             selected = settings.modelId.equals(preset.id, ignoreCase = true),
                             onClick = {
                                 AiSubtitlePreferencesRepository.setModel(preset.id)
@@ -426,11 +476,153 @@ internal fun AiSubtitlePlaybackSettingsSection(
                             },
                         )
                     }
+                    if (hiddenCount > 0) {
+                        DialogOption(
+                            text = seeMoreLabel,
+                            selected = false,
+                            onClick = { modelsExpanded = true },
+                        )
+                    }
                     DialogOption(
                         text = customLabel,
                         selected = settings.modelId.lowercase() !in listedLower,
                         onClick = { activeDialog = MobileAiSettingsDialog.CUSTOM_MODEL },
                     )
+                }
+            }
+        }
+        MobileAiSettingsDialog.EDIT_PRICE -> {
+            val (curIn, curOut) = AiSubtitleModels.pricingFor(settings.provider, settings.modelId)
+            var inText by remember(settings.provider, settings.modelId) { mutableStateOf(curIn.toString()) }
+            var outText by remember(settings.provider, settings.modelId) { mutableStateOf(curOut.toString()) }
+            DialogSurface(
+                onDismissRequest = { activeDialog = null },
+                title = stringResource(Res.string.ai_sub_edit_price_title),
+                message = settings.modelId,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = inText,
+                        onValueChange = { inText = it },
+                        singleLine = true,
+                        label = { Text(stringResource(Res.string.ai_sub_price_input_label)) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = outText,
+                        onValueChange = { outText = it },
+                        singleLine = true,
+                        label = { Text(stringResource(Res.string.ai_sub_price_output_label)) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    DialogButtons {
+                        DialogButton(
+                            text = stringResource(Res.string.ai_sub_clear),
+                            style = DialogButtonStyle.Secondary,
+                            onClick = {
+                                AiSubtitlePreferencesRepository.clearCustomPrice(settings.provider, settings.modelId)
+                                activeDialog = null
+                            },
+                        )
+                        DialogButton(
+                            text = stringResource(Res.string.ai_sub_save),
+                            style = DialogButtonStyle.Primary,
+                            onClick = {
+                                val inVal = inText.replace('$', ' ').trim().toDoubleOrNull()
+                                val outVal = outText.replace('$', ' ').trim().toDoubleOrNull()
+                                if (inVal != null && outVal != null && inVal >= 0.0 && outVal >= 0.0) {
+                                    AiSubtitlePreferencesRepository.setCustomPrice(settings.provider, settings.modelId, inVal, outVal)
+                                    activeDialog = null
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        MobileAiSettingsDialog.VAULT_SAVE -> {
+            var pin by remember { mutableStateOf("") }
+            val savedPrefix = stringResource(Res.string.ai_sub_vault_saved_prefix)
+            val failPrefix = stringResource(Res.string.ai_sub_vault_failed_prefix)
+            DialogSurface(
+                onDismissRequest = { activeDialog = null },
+                title = stringResource(Res.string.ai_sub_vault_save_title),
+                message = stringResource(Res.string.ai_sub_vault_pin_hint),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = pin,
+                        onValueChange = { pin = it },
+                        singleLine = true,
+                        label = { Text("Vault PIN / Passphrase") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    DialogButtons {
+                        DialogButton(
+                            text = stringResource(Res.string.ai_sub_cancel),
+                            style = DialogButtonStyle.Secondary,
+                            onClick = { activeDialog = null },
+                        )
+                        DialogButton(
+                            text = stringResource(Res.string.ai_sub_save),
+                            style = DialogButtonStyle.Primary,
+                            onClick = {
+                                activeDialog = null
+                                vaultBusy = true
+                                scope.launch {
+                                    val res = AiSubtitleEncryptedVault.uploadVault(pin)
+                                    vaultBusy = false
+                                    vaultStatus = res.fold(
+                                        onSuccess = { "$savedPrefix $it" },
+                                        onFailure = { "$failPrefix ${it.message ?: ""}".trim() }
+                                    )
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        MobileAiSettingsDialog.VAULT_RESTORE -> {
+            var pin by remember { mutableStateOf("") }
+            val restoredPrefix = stringResource(Res.string.ai_sub_vault_restored_prefix)
+            val failPrefix = stringResource(Res.string.ai_sub_vault_failed_prefix)
+            DialogSurface(
+                onDismissRequest = { activeDialog = null },
+                title = stringResource(Res.string.ai_sub_vault_restore_title),
+                message = stringResource(Res.string.ai_sub_vault_pin_hint),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = pin,
+                        onValueChange = { pin = it },
+                        singleLine = true,
+                        label = { Text("Vault PIN / Passphrase") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    DialogButtons {
+                        DialogButton(
+                            text = stringResource(Res.string.ai_sub_cancel),
+                            style = DialogButtonStyle.Secondary,
+                            onClick = { activeDialog = null },
+                        )
+                        DialogButton(
+                            text = stringResource(Res.string.ai_sub_save),
+                            style = DialogButtonStyle.Primary,
+                            onClick = {
+                                activeDialog = null
+                                vaultBusy = true
+                                scope.launch {
+                                    val res = AiSubtitleEncryptedVault.restoreVault(pin)
+                                    vaultBusy = false
+                                    vaultStatus = res.fold(
+                                        onSuccess = { "$restoredPrefix $it" },
+                                        onFailure = { "$failPrefix ${it.message ?: ""}".trim() }
+                                    )
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }

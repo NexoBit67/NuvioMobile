@@ -7,10 +7,21 @@ import android.util.Base64
 import android.util.Log
 import java.io.File
 import java.security.KeyStore
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 
 /**
  * Android device-local storage for AI subtitle settings, encrypted API keys (Android Keystore
@@ -98,6 +109,54 @@ internal object AiSubtitlePreferencesAndroid {
                         file.writeText(srtContent, Charsets.UTF_8)
                         "file://${file.absolutePath}"
                     }.getOrNull()
+
+                override fun encryptVaultEnvelope(plaintext: String, passphrase: String): String {
+                    val rng = SecureRandom()
+                    val salt = ByteArray(16).also(rng::nextBytes)
+                    val iv = ByteArray(12).also(rng::nextBytes)
+                    val spec = PBEKeySpec(passphrase.toCharArray(), salt, AiSubtitleEncryptedVault.DEFAULT_ITERATIONS, 256)
+                    val key = try {
+                        SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+                    } finally {
+                        spec.clearPassword()
+                    }
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+                    val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+                    return buildJsonObject {
+                        put("v", AiSubtitleEncryptedVault.VAULT_VERSION)
+                        put("alg", AiSubtitleEncryptedVault.VAULT_ALG)
+                        put("iter", AiSubtitleEncryptedVault.DEFAULT_ITERATIONS)
+                        put("salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+                        put("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+                        put("ct", Base64.encodeToString(ct, Base64.NO_WRAP))
+                    }.toString()
+                }
+
+                override fun decryptVaultEnvelope(envelopeJson: String, passphrase: String): String {
+                    val env = Json { ignoreUnknownKeys = true; isLenient = true }
+                        .parseToJsonElement(envelopeJson).jsonObject
+                    val version = env["v"]?.jsonPrimitive?.intOrNull ?: error("Unsupported vault format")
+                    require(version == AiSubtitleEncryptedVault.VAULT_VERSION) { "Unsupported vault version: $version" }
+                    val iter = (env["iter"]?.jsonPrimitive?.intOrNull ?: AiSubtitleEncryptedVault.DEFAULT_ITERATIONS)
+                        .coerceIn(10_000, 600_000)
+                    val salt = Base64.decode(env["salt"]?.jsonPrimitive?.contentOrNull ?: error("Missing salt"), Base64.DEFAULT)
+                    val iv = Base64.decode(env["iv"]?.jsonPrimitive?.contentOrNull ?: error("Missing iv"), Base64.DEFAULT)
+                    val ct = Base64.decode(env["ct"]?.jsonPrimitive?.contentOrNull ?: error("Missing ct"), Base64.DEFAULT)
+                    val spec = PBEKeySpec(passphrase.toCharArray(), salt, iter, 256)
+                    val key = try {
+                        SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+                    } finally {
+                        spec.clearPassword()
+                    }
+                    return try {
+                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+                        String(cipher.doFinal(ct), Charsets.UTF_8)
+                    } catch (_: Exception) {
+                        error("Wrong vault PIN or corrupted vault")
+                    }
+                }
             }
         )
     }

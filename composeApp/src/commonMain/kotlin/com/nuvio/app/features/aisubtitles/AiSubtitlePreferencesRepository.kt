@@ -15,6 +15,7 @@ data class AiSubtitleSettings(
     val providersWithKey: Set<AiProvider> = emptySet(),
     val favoriteModels: List<String> = emptyList(),
     val liveModels: List<AiModelPreset> = emptyList(),
+    val customPrices: Map<String, Pair<Double, Double>> = emptyMap(),
 ) {
     val hasKeyForProvider: Boolean get() = provider in providersWithKey
     val isReady: Boolean
@@ -36,6 +37,9 @@ internal interface AiSubtitlePlatformStorage {
     fun clearCacheFiles(): Int
     /** Writes a temporary UTF-8 .srt file and returns its `file://` URI for the player engine. */
     fun writeTempSubtitleFile(name: String, srtContent: String): String?
+    /** Optional hardware-accelerated PBKDF2+AES-256-GCM vault envelope encryption/decryption. */
+    fun encryptVaultEnvelope(plaintext: String, passphrase: String): String? = null
+    fun decryptVaultEnvelope(envelopeJson: String, passphrase: String): String? = null
 }
 
 /**
@@ -54,12 +58,22 @@ internal object AiSubtitlePreferencesRepository {
     private const val KEY_SECRET_PREFIX = "ai_sub_key_"
     private const val KEY_FAVORITES_PREFIX = "ai_sub_favorites_"
     private const val KEY_LIVE_MODELS_PREFIX = "ai_sub_live_models_"
+    private const val KEY_CUSTOM_PRICES = "ai_sub_custom_prices"
 
     private var storage: AiSubtitlePlatformStorage? = null
     private var loaded = false
 
     private val _settings = MutableStateFlow(AiSubtitleSettings())
     val settings: StateFlow<AiSubtitleSettings> = _settings.asStateFlow()
+
+    init {
+        AiSubtitleModels.customPriceResolver = { provider, modelId ->
+            _settings.value.customPrices[priceKey(provider, modelId)]
+        }
+    }
+
+    fun priceKey(provider: AiProvider, modelId: String): String =
+        "${provider.id}:${modelId.trim().lowercase()}"
 
     fun installStorage(platformStorage: AiSubtitlePlatformStorage) {
         storage = platformStorage
@@ -99,7 +113,19 @@ internal object AiSubtitlePreferencesRepository {
                     outputPerMillion = parts[3].toDoubleOrNull() ?: 2.0,
                 )
             }
-            .take(4)
+            .take(40)
+        val prices = buildMap<String, Pair<Double, Double>> {
+            s.getString(KEY_CUSTOM_PRICES).orEmpty().split('\n').forEach { line ->
+                val parts = line.split('\t')
+                if (parts.size >= 3 && parts[0].isNotBlank()) {
+                    val inP = parts[1].toDoubleOrNull()
+                    val outP = parts[2].toDoubleOrNull()
+                    if (inP != null && outP != null && inP >= 0.0 && outP >= 0.0) {
+                        put(parts[0].trim().lowercase(), inP to outP)
+                    }
+                }
+            }
+        }
         _settings.value = AiSubtitleSettings(
             enabled = s.getBoolean(KEY_ENABLED, false),
             cloudUploadEnabled = s.getBoolean(KEY_CLOUD_UPLOAD, true),
@@ -112,6 +138,7 @@ internal object AiSubtitlePreferencesRepository {
             providersWithKey = withKey,
             favoriteModels = favs,
             liveModels = live,
+            customPrices = prices,
         )
     }
 
@@ -173,10 +200,70 @@ internal object AiSubtitlePreferencesRepository {
     }
 
     fun setLiveModels(provider: AiProvider, models: List<AiModelPreset>) {
-        val encoded = models.take(4).joinToString("\n") {
+        val encoded = models.take(40).joinToString("\n") {
             "${it.id}\t${it.label.replace('\t', ' ')}\t${it.inputPerMillion}\t${it.outputPerMillion}"
         }
         storage?.putString(KEY_LIVE_MODELS_PREFIX + provider.id, encoded)
+        reload()
+    }
+
+    fun getModelForProvider(provider: AiProvider): String =
+        storage?.getString(KEY_MODEL_PREFIX + provider.id) ?: AiSubtitleModels.defaultModelFor(provider)
+
+    fun getFavoritesForProvider(provider: AiProvider): List<String> =
+        storage?.getString(KEY_FAVORITES_PREFIX + provider.id)
+            .orEmpty()
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+
+    fun setCustomPrice(provider: AiProvider, modelId: String, inPrice: Double, outPrice: Double) {
+        if (inPrice < 0.0 || outPrice < 0.0) return
+        val updated = current().customPrices.toMutableMap()
+        updated[priceKey(provider, modelId)] = inPrice to outPrice
+        saveCustomPrices(updated)
+    }
+
+    fun clearCustomPrice(provider: AiProvider, modelId: String) {
+        val updated = current().customPrices.toMutableMap()
+        updated.remove(priceKey(provider, modelId))
+        saveCustomPrices(updated)
+    }
+
+    private fun saveCustomPrices(map: Map<String, Pair<Double, Double>>) {
+        val encoded = map.entries.joinToString("\n") { (k, v) -> "$k\t${v.first}\t${v.second}" }
+        storage?.putString(KEY_CUSTOM_PRICES, encoded)
+        reload()
+    }
+
+    fun applyVaultSnapshot(
+        provider: AiProvider?,
+        apiKeys: Map<AiProvider, String>,
+        models: Map<AiProvider, String>,
+        favorites: Map<AiProvider, List<String>>,
+        customPrices: Map<String, Pair<Double, Double>>,
+        customBaseUrl: String?,
+        targetLanguage: String?,
+        mode: AiTranslationMode?,
+        cloudUploadEnabled: Boolean?,
+    ) {
+        val s = storage ?: return
+        s.putBoolean(KEY_ENABLED, true)
+        if (provider != null) s.putString(KEY_PROVIDER, provider.id)
+        for ((p, m) in models) s.putString(KEY_MODEL_PREFIX + p.id, m.trim())
+        for ((p, favs) in favorites) s.putString(KEY_FAVORITES_PREFIX + p.id, favs.take(12).joinToString("\n"))
+        if (customBaseUrl != null) s.putString(KEY_CUSTOM_BASE_URL, customBaseUrl.trim().trimEnd('/'))
+        if (targetLanguage != null) s.putString(KEY_TARGET_LANGUAGE, targetLanguage)
+        if (mode != null) s.putString(KEY_MODE, mode.id)
+        if (cloudUploadEnabled != null) s.putBoolean(KEY_CLOUD_UPLOAD, cloudUploadEnabled)
+        if (customPrices.isNotEmpty()) {
+            val merged = current().customPrices.toMutableMap().apply { putAll(customPrices) }
+            s.putString(KEY_CUSTOM_PRICES, merged.entries.joinToString("\n") { (k, v) -> "$k\t${v.first}\t${v.second}" })
+        }
+        for ((p, key) in apiKeys) {
+            s.putSecret(KEY_SECRET_PREFIX + p.id, key.trim().ifEmpty { null })
+        }
         reload()
     }
 
