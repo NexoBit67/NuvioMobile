@@ -31,6 +31,7 @@ import com.nuvio.app.features.aisubtitles.AiSubtitleModels
 import com.nuvio.app.features.aisubtitles.AiSubtitlePreferencesRepository
 import com.nuvio.app.features.aisubtitles.AiTranslationClient
 import com.nuvio.app.features.aisubtitles.AiTranslationMode
+import com.nuvio.app.features.aisubtitles.JevRecommendationService
 import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.stringResource
@@ -46,6 +47,7 @@ private enum class MobileAiSettingsDialog {
     MODE,
     VAULT_SAVE,
     VAULT_RESTORE,
+    JEV_API_KEY,
 }
 
 /**
@@ -319,6 +321,58 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     onClick = {
                         val removed = AiSubtitleCache.clear()
                         cacheStatus = "$cacheClearedPrefix $removed"
+                    },
+                )
+            }
+
+            var jevTesting by remember { mutableStateOf(false) }
+            var jevTestStatus by remember { mutableStateOf<String?>(null) }
+            SettingsGroupDivider(isTablet = isTablet)
+            SettingsSwitchRow(
+                title = "AI For You Picks (TypeSafe Jev)",
+                description = "Automatically rank movies & shows inside every Collection folder for your taste.",
+                checked = settings.jevRecommendationsEnabled,
+                enabled = enabled,
+                isTablet = isTablet,
+                onCheckedChange = AiSubtitlePreferencesRepository::setJevRecommendationsEnabled,
+            )
+
+            SettingsGroupDivider(isTablet = isTablet)
+            SettingsNavigationRow(
+                title = "TypeSafe Jev API Key",
+                description = if (settings.hasJevKey) {
+                    AiSubtitlePreferencesRepository.maskKey(AiSubtitlePreferencesRepository.getJevApiKey())
+                } else {
+                    "Not set — saved locally & synced encrypted via AI Vault"
+                },
+                enabled = enabled,
+                isTablet = isTablet,
+                onClick = { activeDialog = MobileAiSettingsDialog.JEV_API_KEY },
+            )
+
+            if (settings.hasJevKey) {
+                SettingsGroupDivider(isTablet = isTablet)
+                SettingsNavigationRow(
+                    title = "Test TypeSafe Jev Connection",
+                    description = when {
+                        jevTesting -> "Testing…"
+                        jevTestStatus != null -> jevTestStatus!!
+                        else -> "Verify your TypeSafe Jev API key (~150-300ms)"
+                    },
+                    enabled = enabled && !jevTesting,
+                    isTablet = isTablet,
+                    onClick = {
+                        val key = AiSubtitlePreferencesRepository.getJevApiKey().orEmpty()
+                        jevTesting = true
+                        jevTestStatus = null
+                        scope.launch {
+                            val res = JevRecommendationService.testConnection(key)
+                            jevTesting = false
+                            jevTestStatus = res.fold(
+                                onSuccess = { (ms, _) -> "Jev OK (${ms}ms)" },
+                                onFailure = { "Jev failed: ${it.message ?: ""}".trim() }
+                            )
+                        }
                     },
                 )
             }
@@ -712,6 +766,51 @@ internal fun AiSubtitlePlaybackSettingsSection(
                             activeDialog = null
                         },
                     )
+                }
+            }
+        }
+        MobileAiSettingsDialog.JEV_API_KEY -> {
+            var jevInput by remember {
+                mutableStateOf(AiSubtitlePreferencesRepository.getJevApiKey().orEmpty())
+            }
+            DialogSurface(
+                onDismissRequest = { activeDialog = null },
+                title = "TypeSafe Jev API Key",
+                message = "Saved locally and synced encrypted via your AI Vault.",
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = jevInput,
+                        onValueChange = { jevInput = it },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("ts_...") },
+                    )
+                    DialogButtons {
+                        DialogButton(
+                            text = stringResource(Res.string.ai_sub_clear),
+                            style = DialogButtonStyle.Destructive,
+                            onClick = {
+                                AiSubtitlePreferencesRepository.setJevApiKey(null)
+                                JevRecommendationService.clearCache()
+                                activeDialog = null
+                            },
+                        )
+                        DialogButton(
+                            text = stringResource(Res.string.ai_sub_cancel),
+                            style = DialogButtonStyle.Secondary,
+                            onClick = { activeDialog = null },
+                        )
+                        DialogButton(
+                            text = stringResource(Res.string.ai_sub_save),
+                            style = DialogButtonStyle.Primary,
+                            onClick = {
+                                AiSubtitlePreferencesRepository.setJevApiKey(jevInput)
+                                JevRecommendationService.clearCache()
+                                activeDialog = null
+                            },
+                        )
+                    }
                 }
             }
         }

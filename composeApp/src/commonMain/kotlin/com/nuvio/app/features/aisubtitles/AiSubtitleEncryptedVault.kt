@@ -109,6 +109,10 @@ internal object AiSubtitleEncryptedVault {
             put("targetLanguage", current.targetLanguage)
             put("mode", current.mode.id)
             put("cloudUploadEnabled", current.cloudUploadEnabled)
+            val jevKey = AiSubtitlePreferencesRepository.getJevApiKey().orEmpty()
+            if (jevKey.isNotBlank()) keyCount++
+            put("typesafeJevApiKey", jevKey)
+            put("jevRecommendationsEnabled", current.jevRecommendationsEnabled)
         }
         return payload.toString() to keyCount
     }
@@ -158,8 +162,11 @@ internal object AiSubtitleEncryptedVault {
             targetLanguage = root["targetLanguage"]?.jsonPrimitive?.contentOrNull,
             mode = root["mode"]?.jsonPrimitive?.contentOrNull?.let(AiTranslationMode::fromId),
             cloudUploadEnabled = root["cloudUploadEnabled"]?.jsonPrimitive?.booleanOrNull,
+            typesafeJevApiKey = root["typesafeJevApiKey"]?.jsonPrimitive?.contentOrNull?.trim(),
+            jevRecommendationsEnabled = root["jevRecommendationsEnabled"]?.jsonPrimitive?.booleanOrNull,
         )
-        return apiKeys.size
+        val hasJev = !root["typesafeJevApiKey"]?.jsonPrimitive?.contentOrNull?.trim().isNullOrEmpty()
+        return apiKeys.size + if (hasJev) 1 else 0
     }
 
     // =========================================================================

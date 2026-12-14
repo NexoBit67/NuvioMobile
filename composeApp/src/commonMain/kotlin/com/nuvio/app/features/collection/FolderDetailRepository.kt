@@ -11,6 +11,7 @@ import com.nuvio.app.features.catalog.nextCatalogPaginationState
 import com.nuvio.app.features.catalog.supportsPagination
 import com.nuvio.app.core.poster.withCustomPosterUrls
 import com.nuvio.app.core.i18n.localizedMediaTypeLabel
+import com.nuvio.app.features.aisubtitles.JevRecommendationService
 import com.nuvio.app.features.home.HomeCatalogSettingsRepository
 import com.nuvio.app.features.home.HomeCatalogSection
 import com.nuvio.app.features.home.MetaPreview
@@ -66,6 +67,7 @@ data class FolderDetailUiState(
     val selectedTabIndex: Int = 0,
     val isLoading: Boolean = true,
     val showAllTab: Boolean = true,
+    val jevForYouItems: List<MetaPreview> = emptyList(),
 ) {
     val selectedTab: FolderTab?
         get() = tabs.getOrNull(selectedTabIndex)
@@ -99,6 +101,8 @@ object FolderDetailRepository {
     val uiState: StateFlow<FolderDetailUiState> = _uiState.asStateFlow()
 
     private val loadJobs = mutableMapOf<Int, Job>()
+    private var jevRankJob: Job? = null
+    private var jevRankFired: Boolean = false
     private var activeCollectionId: String? = null
     private var activeFolderId: String? = null
     private var activeShowCatalogType: Boolean? = null
@@ -266,6 +270,9 @@ object FolderDetailRepository {
     fun clear() {
         loadJobs.values.forEach { it.cancel() }
         loadJobs.clear()
+        jevRankJob?.cancel()
+        jevRankJob = null
+        jevRankFired = false
         activeCollectionId = null
         activeFolderId = null
         activeShowCatalogType = null
@@ -300,6 +307,35 @@ object FolderDetailRepository {
                 tabs = updatedTabs,
                 isLoading = !allDone,
             )
+        }
+        scheduleJevForYouRanking()
+    }
+
+    private fun scheduleJevForYouRanking() {
+        val current = _uiState.value
+        if (jevRankFired || current.jevForYouItems.isNotEmpty()) return
+        if (!JevRecommendationService.isConfigured()) return
+        val loadedItems = current.tabs.filter { !it.isAllTab }.flatMap { it.items }
+        if (loadedItems.size < 3) return
+        val anyStillLoading = current.tabs.any { !it.isAllTab && it.isLoading }
+        val targetFolderId = activeFolderId ?: return
+        jevRankJob?.cancel()
+        jevRankJob = scope.launch {
+            kotlinx.coroutines.delay(if (anyStillLoading) 750L else 120L)
+            if (jevRankFired || activeFolderId != targetFolderId) return@launch
+            jevRankFired = true
+            val snap = _uiState.value
+            val candidates = snap.tabs.filter { !it.isAllTab }.flatMap { it.items }
+            if (candidates.size < 3) return@launch
+            val ranked = JevRecommendationService.rankFolderItems(
+                folderId = targetFolderId,
+                folderTitle = snap.folder?.title.orEmpty(),
+                collectionTitle = snap.collectionTitle,
+                candidates = candidates,
+            )
+            if (activeFolderId == targetFolderId && ranked.isNotEmpty()) {
+                _uiState.update { it.copy(jevForYouItems = ranked) }
+            }
         }
     }
 
@@ -445,7 +481,28 @@ object FolderDetailRepository {
         val folder = current.folder ?: return emptyList()
         val collectionId = activeCollectionId ?: return emptyList()
 
-        return current.tabs.filter { !it.isAllTab && it.items.isNotEmpty() }.mapNotNull { tab ->
+        val jevSection = if (current.jevForYouItems.isNotEmpty()) {
+            HomeCatalogSection(
+                key = "folder_${folder.id}_jev_for_you",
+                title = "For You (AI)",
+                subtitle = "TypeSafe Jev",
+                addonName = "",
+                target = CatalogTarget.CollectionSource(
+                    collectionId = collectionId,
+                    folderId = folder.id,
+                    sourceKey = "jev_for_you",
+                    contentType = current.jevForYouItems.firstOrNull()?.type ?: "movie",
+                    supportsPagination = false,
+                ),
+                items = current.jevForYouItems,
+                availableItemCount = current.jevForYouItems.size,
+                hasMore = false,
+            )
+        } else {
+            null
+        }
+
+        return listOfNotNull(jevSection) + current.tabs.filter { !it.isAllTab && it.items.isNotEmpty() }.mapNotNull { tab ->
             val directSource = tab.source?.let { it.isTmdb || it.isTrakt } == true
             val target = if (directSource) {
                 val sourceKey = tab.sourceKey ?: return@mapNotNull null

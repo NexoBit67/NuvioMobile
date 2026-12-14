@@ -289,6 +289,36 @@ private fun TabbedGridContent(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
+                        if (uiState.jevForYouItems.isNotEmpty() && uiState.selectedTabIndex == 0) {
+                            item(span = { GridItemSpan(maxLineSpan) }, key = "jev_for_you_header_row") {
+                                val jevSection = remember(uiState.folder?.id, uiState.jevForYouItems) {
+                                    HomeCatalogSection(
+                                        key = "folder_${uiState.folder?.id.orEmpty()}_jev_for_you",
+                                        title = "For You (AI)",
+                                        subtitle = "TypeSafe Jev",
+                                        addonName = "",
+                                        target = com.nuvio.app.features.catalog.CatalogTarget.CollectionSource(
+                                            collectionId = "",
+                                            folderId = uiState.folder?.id.orEmpty(),
+                                            sourceKey = "jev_for_you",
+                                            contentType = uiState.jevForYouItems.firstOrNull()?.type ?: "movie",
+                                            supportsPagination = false,
+                                        ),
+                                        items = uiState.jevForYouItems,
+                                        availableItemCount = uiState.jevForYouItems.size,
+                                        hasMore = false,
+                                    )
+                                }
+                                HomeCatalogRowSection(
+                                    section = jevSection,
+                                    entries = uiState.jevForYouItems,
+                                    onViewAllClick = null,
+                                    watchedKeys = watchedKeys,
+                                    onPosterClick = onPosterClick,
+                                )
+                            }
+                        }
+
                         items(
                             items = selectedTab.items.withDuplicateSafeLazyKeys { item -> item.stableKey() },
                             key = { item -> item.lazyKey },

@@ -7,6 +7,8 @@ import kotlinx.coroutines.flow.asStateFlow
 data class AiSubtitleSettings(
     val enabled: Boolean = false,
     val cloudUploadEnabled: Boolean = true,
+    val jevRecommendationsEnabled: Boolean = true,
+    val hasJevKey: Boolean = false,
     val provider: AiProvider = AiProvider.GEMINI,
     val modelId: String = AiSubtitleModels.defaultModelFor(AiProvider.GEMINI),
     val customBaseUrl: String = "",
@@ -50,6 +52,8 @@ internal interface AiSubtitlePlatformStorage {
 internal object AiSubtitlePreferencesRepository {
     private const val KEY_ENABLED = "ai_sub_enabled"
     private const val KEY_CLOUD_UPLOAD = "ai_sub_cloud_upload_enabled"
+    private const val KEY_JEV_ENABLED = "jev_recommendations_enabled"
+    private const val KEY_JEV_SECRET = "ai_sub_key_typesafe_jev"
     private const val KEY_PROVIDER = "ai_sub_provider"
     private const val KEY_MODEL_PREFIX = "ai_sub_model_"
     private const val KEY_CUSTOM_BASE_URL = "ai_sub_custom_base_url"
@@ -129,6 +133,8 @@ internal object AiSubtitlePreferencesRepository {
         _settings.value = AiSubtitleSettings(
             enabled = s.getBoolean(KEY_ENABLED, false),
             cloudUploadEnabled = s.getBoolean(KEY_CLOUD_UPLOAD, true),
+            jevRecommendationsEnabled = s.getBoolean(KEY_JEV_ENABLED, true),
+            hasJevKey = s.hasSecret(KEY_JEV_SECRET),
             provider = provider,
             modelId = s.getString(KEY_MODEL_PREFIX + provider.id)
                 ?: AiSubtitleModels.defaultModelFor(provider),
@@ -156,6 +162,20 @@ internal object AiSubtitlePreferencesRepository {
         storage?.putBoolean(KEY_CLOUD_UPLOAD, enabled)
         reload()
     }
+
+    fun setJevRecommendationsEnabled(enabled: Boolean) {
+        storage?.putBoolean(KEY_JEV_ENABLED, enabled)
+        reload()
+    }
+
+    fun setJevApiKey(apiKey: String?) {
+        val trimmed = apiKey?.trim().orEmpty().ifEmpty { null }
+        storage?.putSecret(KEY_JEV_SECRET, trimmed)
+        reload()
+    }
+
+    fun getJevApiKey(): String? =
+        storage?.getSecret(KEY_JEV_SECRET)
 
     fun setProvider(provider: AiProvider) {
         storage?.putString(KEY_PROVIDER, provider.id)
@@ -247,6 +267,8 @@ internal object AiSubtitlePreferencesRepository {
         targetLanguage: String?,
         mode: AiTranslationMode?,
         cloudUploadEnabled: Boolean?,
+        typesafeJevApiKey: String? = null,
+        jevRecommendationsEnabled: Boolean? = null,
     ) {
         val s = storage ?: return
         s.putBoolean(KEY_ENABLED, true)
@@ -257,12 +279,16 @@ internal object AiSubtitlePreferencesRepository {
         if (targetLanguage != null) s.putString(KEY_TARGET_LANGUAGE, targetLanguage)
         if (mode != null) s.putString(KEY_MODE, mode.id)
         if (cloudUploadEnabled != null) s.putBoolean(KEY_CLOUD_UPLOAD, cloudUploadEnabled)
+        if (jevRecommendationsEnabled != null) s.putBoolean(KEY_JEV_ENABLED, jevRecommendationsEnabled)
         if (customPrices.isNotEmpty()) {
             val merged = current().customPrices.toMutableMap().apply { putAll(customPrices) }
             s.putString(KEY_CUSTOM_PRICES, merged.entries.joinToString("\n") { (k, v) -> "$k\t${v.first}\t${v.second}" })
         }
         for ((p, key) in apiKeys) {
             s.putSecret(KEY_SECRET_PREFIX + p.id, key.trim().ifEmpty { null })
+        }
+        if (!typesafeJevApiKey.isNullOrBlank()) {
+            s.putSecret(KEY_JEV_SECRET, typesafeJevApiKey.trim())
         }
         reload()
     }
