@@ -19,6 +19,9 @@ import com.nuvio.app.features.home.filterReleasedItems
 import com.nuvio.app.features.home.stableKey
 import com.nuvio.app.features.trakt.TraktPublicListSourceResolver
 import com.nuvio.app.features.watchprogress.CurrentDateProvider
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -101,6 +104,7 @@ object FolderDetailRepository {
     val uiState: StateFlow<FolderDetailUiState> = _uiState.asStateFlow()
 
     private val loadJobs = mutableMapOf<Int, Job>()
+    private val jevLock = SynchronizedObject()
     private var jevRankJob: Job? = null
     private var jevRankFired: Boolean = false
     private var activeCollectionId: String? = null
@@ -270,9 +274,11 @@ object FolderDetailRepository {
     fun clear() {
         loadJobs.values.forEach { it.cancel() }
         loadJobs.clear()
-        jevRankJob?.cancel()
-        jevRankJob = null
-        jevRankFired = false
+        synchronized(jevLock) {
+            jevRankJob?.cancel()
+            jevRankJob = null
+            jevRankFired = false
+        }
         activeCollectionId = null
         activeFolderId = null
         activeShowCatalogType = null
@@ -313,28 +319,59 @@ object FolderDetailRepository {
 
     private fun scheduleJevForYouRanking() {
         val current = _uiState.value
-        if (jevRankFired || current.jevForYouItems.isNotEmpty()) return
+        if (current.jevForYouItems.isNotEmpty()) return
         if (!JevRecommendationService.isConfigured()) return
         val loadedItems = current.tabs.filter { !it.isAllTab }.flatMap { it.items }
         if (loadedItems.size < 3) return
         val anyStillLoading = current.tabs.any { !it.isAllTab && it.isLoading }
         val targetFolderId = activeFolderId ?: return
-        jevRankJob?.cancel()
-        jevRankJob = scope.launch {
-            kotlinx.coroutines.delay(if (anyStillLoading) 750L else 120L)
-            if (jevRankFired || activeFolderId != targetFolderId) return@launch
-            jevRankFired = true
-            val snap = _uiState.value
-            val candidates = snap.tabs.filter { !it.isAllTab }.flatMap { it.items }
-            if (candidates.size < 3) return@launch
-            val ranked = JevRecommendationService.rankFolderItems(
-                folderId = targetFolderId,
-                folderTitle = snap.folder?.title.orEmpty(),
-                collectionTitle = snap.collectionTitle,
-                candidates = candidates,
-            )
-            if (activeFolderId == targetFolderId && ranked.isNotEmpty()) {
-                _uiState.update { it.copy(jevForYouItems = ranked) }
+        synchronized(jevLock) {
+            if (jevRankFired) return
+            jevRankJob?.cancel()
+            jevRankJob = scope.launch {
+                kotlinx.coroutines.delay(if (anyStillLoading) 750L else 120L)
+                val shouldRun = synchronized(jevLock) {
+                    if (jevRankFired || activeFolderId != targetFolderId) {
+                        false
+                    } else {
+                        jevRankFired = true
+                        true
+                    }
+                }
+                if (!shouldRun) return@launch
+                try {
+                    val snap = _uiState.value
+                    val candidates = snap.tabs.filter { !it.isAllTab }.flatMap { it.items }
+                    if (candidates.size < 3) {
+                        synchronized(jevLock) {
+                            if (activeFolderId == targetFolderId) jevRankFired = false
+                        }
+                        return@launch
+                    }
+                    val ranked = JevRecommendationService.rankFolderItems(
+                        folderId = targetFolderId,
+                        folderTitle = snap.folder?.title.orEmpty(),
+                        collectionTitle = snap.collectionTitle,
+                        candidates = candidates,
+                    )
+                    if (activeFolderId == targetFolderId && ranked.isNotEmpty()) {
+                        _uiState.update { it.copy(jevForYouItems = ranked) }
+                    } else {
+                        synchronized(jevLock) {
+                            if (activeFolderId == targetFolderId) jevRankFired = false
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    synchronized(jevLock) {
+                        if (activeFolderId == targetFolderId) jevRankFired = false
+                    }
+                    throw e
+                } catch (e: Throwable) {
+                    log.w(e) { "Jev folder ranking failed" }
+                    synchronized(jevLock) {
+                        if (activeFolderId == targetFolderId) jevRankFired = false
+                    }
+                }
             }
         }
     }
@@ -476,7 +513,7 @@ object FolderDetailRepository {
         _uiState.value = current.copy(tabs = updatedTabs)
     }
 
-    fun getCatalogSectionsForRows(): List<HomeCatalogSection> {
+    fun getCatalogSectionsForRows(jevForYouTitle: String = "For You (AI)"): List<HomeCatalogSection> {
         val current = _uiState.value
         val folder = current.folder ?: return emptyList()
         val collectionId = activeCollectionId ?: return emptyList()
@@ -484,7 +521,7 @@ object FolderDetailRepository {
         val jevSection = if (current.jevForYouItems.isNotEmpty()) {
             HomeCatalogSection(
                 key = "folder_${folder.id}_jev_for_you",
-                title = "For You (AI)",
+                title = jevForYouTitle,
                 subtitle = "TypeSafe Jev",
                 addonName = "",
                 target = CatalogTarget.CollectionSource(

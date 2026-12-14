@@ -7,6 +7,7 @@ import com.nuvio.app.core.auth.AuthState
 import com.nuvio.app.core.network.SupabaseProvider
 import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.postgrest.rpc
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -22,7 +23,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.io.encoding.Base64
-import kotlin.random.Random
 
 /**
  * Cross-platform E2EE AI API Vault (PBKDF2-HMAC-SHA256 + AES-256-GCM).
@@ -37,7 +37,7 @@ internal object AiSubtitleEncryptedVault {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
     suspend fun uploadVault(passphrase: String): Result<Int> = withContext(Dispatchers.Default) {
-        runCatching {
+        try {
             require(passphrase.length >= 4) { "Vault PIN must be at least 4 characters" }
             val authState = AuthRepository.state.value
             require(authState is AuthState.Authenticated && !authState.isAnonymous) {
@@ -52,12 +52,16 @@ internal object AiSubtitleEncryptedVault {
                 "upsert_ai_encrypted_vault",
                 buildJsonObject { put("p_vault_json", envelope) }
             )
-            keyCount
+            Result.success(keyCount)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
         }
     }
 
     suspend fun restoreVault(passphrase: String): Result<Int> = withContext(Dispatchers.Default) {
-        runCatching {
+        try {
             require(passphrase.isNotEmpty()) { "Vault PIN is required" }
             val authState = AuthRepository.state.value
             require(authState is AuthState.Authenticated && !authState.isAnonymous) {
@@ -70,7 +74,11 @@ internal object AiSubtitleEncryptedVault {
             val storage = AiSubtitlePreferencesRepository.platformStorage()
             val plaintext = storage?.decryptVaultEnvelope(raw, passphrase)
                 ?: decryptEnvelopePure(json.parseToJsonElement(raw).jsonObject, passphrase)
-            applyPlaintextPayload(plaintext)
+            Result.success(applyPlaintextPayload(plaintext))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
         }
     }
 
@@ -173,8 +181,9 @@ internal object AiSubtitleEncryptedVault {
     // Pure-Kotlin PBKDF2-HMAC-SHA256 + AES-256-GCM (used on iOS / tests)
     // =========================================================================
     internal fun encryptEnvelopePure(plaintext: String, passphrase: String): JsonObject {
-        val salt = Random.Default.nextBytes(16)
-        val iv = Random.Default.nextBytes(12)
+        val storage = AiSubtitlePreferencesRepository.platformStorage()
+        val salt = storage?.secureRandomBytes(16) ?: platformSecureRandomBytes(16)
+        val iv = storage?.secureRandomBytes(12) ?: platformSecureRandomBytes(12)
         val key = pbkdf2HmacSha256(passphrase.encodeToByteArray(), salt, DEFAULT_ITERATIONS, 32)
         val ct = aes256GcmEncrypt(key, iv, plaintext.encodeToByteArray())
         return buildJsonObject {
@@ -187,13 +196,32 @@ internal object AiSubtitleEncryptedVault {
         }
     }
 
+    private fun decodeBase64Field(envelope: JsonObject, field: String): ByteArray {
+        val raw = envelope[field]?.jsonPrimitive?.contentOrNull
+            ?.replace(Regex("\\s+"), "")
+            ?.takeIf { it.isNotEmpty() }
+            ?: error("Missing $field")
+        return try {
+            Base64.decode(raw)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("Invalid base64 encoding for $field", e)
+        }
+    }
+
     internal fun decryptEnvelopePure(envelope: JsonObject, passphrase: String): String {
         val version = envelope["v"]?.jsonPrimitive?.intOrNull ?: error("Unsupported vault format")
         require(version == VAULT_VERSION) { "Unsupported vault version: $version" }
+        val alg = envelope["alg"]?.jsonPrimitive?.contentOrNull?.trim()
+        if (!alg.isNullOrEmpty()) {
+            require(alg == VAULT_ALG) { "Unsupported vault algorithm: $alg" }
+        }
         val iter = (envelope["iter"]?.jsonPrimitive?.intOrNull ?: DEFAULT_ITERATIONS).coerceIn(10_000, 600_000)
-        val salt = Base64.decode(envelope["salt"]?.jsonPrimitive?.contentOrNull ?: error("Missing salt"))
-        val iv = Base64.decode(envelope["iv"]?.jsonPrimitive?.contentOrNull ?: error("Missing iv"))
-        val ct = Base64.decode(envelope["ct"]?.jsonPrimitive?.contentOrNull ?: error("Missing ct"))
+        val salt = decodeBase64Field(envelope, "salt")
+        val iv = decodeBase64Field(envelope, "iv")
+        val ct = decodeBase64Field(envelope, "ct")
+        require(salt.isNotEmpty()) { "Invalid salt" }
+        require(iv.size == 12) { "Invalid IV length: ${iv.size}" }
+        require(ct.size >= 16) { "Invalid ciphertext" }
         val key = pbkdf2HmacSha256(passphrase.encodeToByteArray(), salt, iter, 32)
         val plain = aes256GcmDecrypt(key, iv, ct)
         return plain.decodeToString()
@@ -432,6 +460,8 @@ internal object AiSubtitleEncryptedVault {
     }
 
     private fun aes256GcmEncrypt(key: ByteArray, iv12: ByteArray, plaintext: ByteArray): ByteArray {
+        require(key.size == 32) { "Invalid key length: ${key.size}" }
+        require(iv12.size == 12) { "Invalid IV length: ${iv12.size}" }
         val rk = aes256ExpandKey(key)
         val h = aes256EncryptBlock(rk, ByteArray(16))
         val j0 = ByteArray(16)
@@ -447,6 +477,8 @@ internal object AiSubtitleEncryptedVault {
     }
 
     private fun aes256GcmDecrypt(key: ByteArray, iv12: ByteArray, ctWithTag: ByteArray): ByteArray {
+        require(key.size == 32) { "Invalid key length: ${key.size}" }
+        require(iv12.size == 12) { "Invalid IV length: ${iv12.size}" }
         require(ctWithTag.size >= 16) { "Invalid ciphertext" }
         val rk = aes256ExpandKey(key)
         val h = aes256EncryptBlock(rk, ByteArray(16))

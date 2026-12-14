@@ -6,6 +6,7 @@ import com.nuvio.app.core.auth.AuthState
 import com.nuvio.app.core.network.SupabaseProvider
 import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.postgrest.rpc
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
@@ -41,7 +42,7 @@ internal object AiSubtitleCloudUploader {
         val srt = AiBatchPlanner.buildSrt(cues, translated) { AiRtlFormatter.format(it, targetLanguage.code) }
         if (srt.isBlank()) return@withContext false
 
-        runCatching {
+        try {
             val label = buildString {
                 append("AI · ")
                 append(targetLanguage.englishName)
@@ -63,9 +64,12 @@ internal object AiSubtitleCloudUploader {
             }
             SupabaseProvider.client.postgrest.rpc("upsert_ai_cloud_subtitle", params)
             true
-        }.onFailure { err ->
+        } catch (e: CancellationException) {
+            throw e
+        } catch (err: Throwable) {
             log.w { "Cloud subtitle upload skipped: ${err.message}" }
-        }.getOrDefault(false)
+            false
+        }
     }
 
     private data class NormalizedTarget(

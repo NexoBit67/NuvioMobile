@@ -200,6 +200,8 @@ internal object PlayerSubtitleRtlFix {
 
     private fun fixRtlPunctuationForLtr(line: CharSequence, preserveSpans: Boolean): CharSequence {
         if (line.isEmpty()) return line
+        val first = line[0]
+        if (first == '\u200F' || first == '\u202B' || first == '\u2067') return line
         val hasCr = line[line.length - 1] == '\r'
         val end0 = if (hasCr) line.length - 1 else line.length
         if (end0 == 0) return line
@@ -226,6 +228,8 @@ internal object PlayerSubtitleRtlFix {
         preserveSpans: Boolean
     ): CharSequence {
         if (line.isEmpty()) return line
+        val first = line[0]
+        if (first == '\u200F' || first == '\u202B' || first == '\u2067') return line
         val hasCr = line[line.length - 1] == '\r'
         val end0 = if (hasCr) line.length - 1 else line.length
         if (end0 == 0) return line

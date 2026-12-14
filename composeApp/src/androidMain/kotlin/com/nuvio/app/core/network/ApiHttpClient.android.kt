@@ -21,3 +21,21 @@ internal actual fun createApiHttpClient(): HttpClient = HttpClient(OkHttp) {
         addInterceptor(NetworkErrorInterceptor())
     }
 }
+
+internal actual fun createAiHttpClient(): HttpClient = HttpClient(OkHttp) {
+    followRedirects = true
+    expectSuccess = false
+    install(HttpTimeout) {
+        requestTimeoutMillis = 120_000
+        connectTimeoutMillis = 20_000
+        socketTimeoutMillis = 120_000
+    }
+    engine {
+        config {
+            followRedirects(true)
+            followSslRedirects(true)
+            retryOnConnectionFailure(true)
+        }
+        addInterceptor(NetworkErrorInterceptor())
+    }
+}

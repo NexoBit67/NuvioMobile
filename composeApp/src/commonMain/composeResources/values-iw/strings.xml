@@ -2675,10 +2675,24 @@ Therefore, duplicate the values-he directory as values-iw. Keep both directories
     <string name="ai_sub_favorite_model_title">הוסף מודל זה למועדפים (★)</string>
     <string name="ai_sub_favorite_model_desc">נועץ את המודל הנבחר במועדפים כך שיישאר זמין תמיד גם כשיוצאים מודלים חדשים</string>
     <string name="ai_sub_favorite_badge">מועדף</string>
-    <string name="ai_sub_refresh_models_title">טען 4 מודלים הכי חדשים (Live)</string>
-    <string name="ai_sub_refresh_models_desc">שולף את 4 המודלים החדשים ביותר ישירות מה-API של הספק</string>
+    <string name="ai_sub_refresh_models_title">טען מודלים עדכניים (Live)</string>
+    <string name="ai_sub_refresh_models_desc">שולף את המודלים החדשים ביותר ישירות מה-API של הספק</string>
     <string name="ai_sub_refreshing_models">טוען…</string>
-    <string name="ai_sub_models_live_badge">עדכני (4 חדשים)</string>
+    <string name="ai_sub_models_live_badge">עדכני (%1$d)</string>
     <string name="ai_sub_refresh_models_success_prefix">נטענו מודלים חדשים:</string>
     <string name="ai_sub_refresh_models_failed_prefix">טעינת המודלים נכשלה:</string>
+    <string name="ai_sub_restore">שחזר</string>
+    <string name="ai_sub_vault_pin_label">קוד / סיסמת כספת</string>
+    <string name="ai_sub_price_invalid">הזן מספרים תקינים שאינם שליליים</string>
+    <string name="jev_for_you_title">בשבילך (AI)</string>
+    <string name="jev_enable_title">המלצות AI בשבילך (TypeSafe Jev)</string>
+    <string name="jev_enable_desc">מדרג אוטומטית סרטים וסדרות בכל תיקיית אוסף לפי הטעם שלך.</string>
+    <string name="jev_apikey_title">מפתח API של TypeSafe Jev</string>
+    <string name="jev_apikey_not_set">לא הוגדר — נשמר מקומית ומסונכרן מוצפן דרך כספת ה-AI</string>
+    <string name="jev_apikey_dialog_message">נשמר מקומית ומסונכרן מוצפן דרך כספת ה-AI שלך.</string>
+    <string name="jev_apikey_placeholder">מפתח API של TypeSafe Jev (ts_…)</string>
+    <string name="jev_test_title">בדיקת חיבור TypeSafe Jev</string>
+    <string name="jev_test_desc">אימות מפתח ה-API של TypeSafe Jev (~150-300ms)</string>
+    <string name="jev_test_success">חיבור Jev תקין (%1$dms)</string>
+    <string name="jev_test_failed_prefix">חיבור Jev נכשל:</string>
 </resources>

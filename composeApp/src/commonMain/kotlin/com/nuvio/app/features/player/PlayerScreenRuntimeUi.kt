@@ -895,12 +895,14 @@ private fun PlayerScreenRuntime.RenderPlayerModals(displayedPositionMs: Long) {
             onDismiss = { showSwitchEngineConfirm = false },
         )
     }
-    Box(modifier = Modifier.fillMaxSize()) {
-        AiSubtitleStatusPill(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 20.dp, end = 20.dp)
-        )
+    if (!rememberIsInPictureInPicture()) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            AiSubtitleStatusPill(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 20.dp, end = 20.dp)
+            )
+        }
     }
     pendingAiSubtitleRequest?.let { (source, isSelected) ->
         AiSubtitleTranslationDialog(

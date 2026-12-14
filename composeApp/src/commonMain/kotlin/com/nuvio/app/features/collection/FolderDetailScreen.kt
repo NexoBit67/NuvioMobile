@@ -71,6 +71,7 @@ import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.collections_folder_empty_items
 import nuvio.composeapp.generated.resources.collections_folder_not_found
 import nuvio.composeapp.generated.resources.collections_tab_all
+import nuvio.composeapp.generated.resources.jev_for_you_title
 import org.jetbrains.compose.resources.stringResource
 
 private val FolderCoverHeight = 176.dp
@@ -291,10 +292,11 @@ private fun TabbedGridContent(
                     ) {
                         if (uiState.jevForYouItems.isNotEmpty() && uiState.selectedTabIndex == 0) {
                             item(span = { GridItemSpan(maxLineSpan) }, key = "jev_for_you_header_row") {
-                                val jevSection = remember(uiState.folder?.id, uiState.jevForYouItems) {
+                                val jevTitle = stringResource(Res.string.jev_for_you_title)
+                                val jevSection = remember(uiState.folder?.id, uiState.jevForYouItems, jevTitle) {
                                     HomeCatalogSection(
                                         key = "folder_${uiState.folder?.id.orEmpty()}_jev_for_you",
-                                        title = "For You (AI)",
+                                        title = jevTitle,
                                         subtitle = "TypeSafe Jev",
                                         addonName = "",
                                         target = com.nuvio.app.features.catalog.CatalogTarget.CollectionSource(
@@ -312,6 +314,7 @@ private fun TabbedGridContent(
                                 HomeCatalogRowSection(
                                     section = jevSection,
                                     entries = uiState.jevForYouItems,
+                                    sectionPadding = 0.dp,
                                     onViewAllClick = null,
                                     watchedKeys = watchedKeys,
                                     onPosterClick = onPosterClick,
@@ -358,7 +361,8 @@ private fun RowsContent(
     onCatalogClick: (HomeCatalogSection) -> Unit,
     onPosterClick: (MetaPreview) -> Unit,
 ) {
-    val sections = FolderDetailRepository.getCatalogSectionsForRows()
+    val jevForYouTitle = stringResource(Res.string.jev_for_you_title)
+    val sections = FolderDetailRepository.getCatalogSectionsForRows(jevForYouTitle = jevForYouTitle)
 
     if (uiState.isLoading && sections.isEmpty()) {
         LoadingIndicator()
@@ -385,7 +389,7 @@ private fun RowsContent(
             HomeCatalogRowSection(
                 section = section,
                 entries = section.items.take(18),
-                onViewAllClick = if (section.canOpenCatalog(18)) {
+                onViewAllClick = if (!section.key.endsWith("_jev_for_you") && section.canOpenCatalog(18)) {
                     { onCatalogClick(section) }
                 } else {
                     null

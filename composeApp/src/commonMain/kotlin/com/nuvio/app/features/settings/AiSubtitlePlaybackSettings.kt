@@ -34,6 +34,7 @@ import com.nuvio.app.features.aisubtitles.AiTranslationMode
 import com.nuvio.app.features.aisubtitles.JevRecommendationService
 import kotlinx.coroutines.launch
 import nuvio.composeapp.generated.resources.*
+import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 
 private enum class MobileAiSettingsDialog {
@@ -71,9 +72,12 @@ internal fun AiSubtitlePlaybackSettingsSection(
     var testing by remember { mutableStateOf(false) }
     var refreshModelsStatus by remember { mutableStateOf<String?>(null) }
     var refreshingModels by remember { mutableStateOf(false) }
-    var vaultStatus by remember { mutableStateOf<String?>(null) }
+    var vaultSaveStatus by remember { mutableStateOf<String?>(null) }
+    var vaultRestoreStatus by remember { mutableStateOf<String?>(null) }
     var vaultBusy by remember { mutableStateOf(false) }
     var cacheStatus by remember { mutableStateOf<String?>(null) }
+    var jevTesting by remember { mutableStateOf(false) }
+    var jevTestStatus by remember { mutableStateOf<String?>(null) }
 
     SettingsSection(
         title = stringResource(Res.string.ai_sub_settings_section),
@@ -189,13 +193,14 @@ internal fun AiSubtitlePlaybackSettingsSection(
                 val refreshMissing = stringResource(Res.string.ai_sub_not_configured)
                 val refreshOkPrefix = stringResource(Res.string.ai_sub_refresh_models_success_prefix)
                 val refreshFailPrefix = stringResource(Res.string.ai_sub_refresh_models_failed_prefix)
+                val liveBadgeLabel = stringResource(Res.string.ai_sub_models_live_badge, settings.liveModels.size)
                 SettingsGroupDivider(isTablet = isTablet)
                 SettingsNavigationRow(
                     title = stringResource(Res.string.ai_sub_refresh_models_title),
                     description = when {
                         refreshingModels -> refreshingLabel
                         refreshModelsStatus != null -> refreshModelsStatus!!
-                        settings.liveModels.isNotEmpty() -> "Live (${settings.liveModels.size})"
+                        settings.liveModels.isNotEmpty() -> liveBadgeLabel
                         else -> refreshDescDefault
                     },
                     enabled = enabled && !refreshingModels,
@@ -254,25 +259,6 @@ internal fun AiSubtitlePlaybackSettingsSection(
                     onCheckedChange = AiSubtitlePreferencesRepository::setCloudUploadEnabled,
                 )
 
-                val vaultBusyLabel = stringResource(Res.string.ai_sub_vault_busy)
-                SettingsGroupDivider(isTablet = isTablet)
-                SettingsNavigationRow(
-                    title = stringResource(Res.string.ai_sub_vault_save_title),
-                    description = if (vaultBusy) vaultBusyLabel else (vaultStatus ?: stringResource(Res.string.ai_sub_vault_save_desc)),
-                    enabled = enabled && !vaultBusy,
-                    isTablet = isTablet,
-                    onClick = { activeDialog = MobileAiSettingsDialog.VAULT_SAVE },
-                )
-
-                SettingsGroupDivider(isTablet = isTablet)
-                SettingsNavigationRow(
-                    title = stringResource(Res.string.ai_sub_vault_restore_title),
-                    description = if (vaultBusy) vaultBusyLabel else stringResource(Res.string.ai_sub_vault_restore_desc),
-                    enabled = enabled && !vaultBusy,
-                    isTablet = isTablet,
-                    onClick = { activeDialog = MobileAiSettingsDialog.VAULT_RESTORE },
-                )
-
                 val testDescDefault = stringResource(Res.string.ai_sub_test_desc)
                 val testingLabel = stringResource(Res.string.ai_sub_testing)
                 val testMissing = stringResource(Res.string.ai_sub_not_configured)
@@ -325,27 +311,50 @@ internal fun AiSubtitlePlaybackSettingsSection(
                 )
             }
 
-            var jevTesting by remember { mutableStateOf(false) }
-            var jevTestStatus by remember { mutableStateOf<String?>(null) }
+            val vaultBusyLabel = stringResource(Res.string.ai_sub_vault_busy)
+            SettingsGroupDivider(isTablet = isTablet)
+            SettingsNavigationRow(
+                title = stringResource(Res.string.ai_sub_vault_save_title),
+                description = if (vaultBusy) vaultBusyLabel else (vaultSaveStatus ?: stringResource(Res.string.ai_sub_vault_save_desc)),
+                enabled = !vaultBusy,
+                isTablet = isTablet,
+                onClick = { activeDialog = MobileAiSettingsDialog.VAULT_SAVE },
+            )
+
+            SettingsGroupDivider(isTablet = isTablet)
+            SettingsNavigationRow(
+                title = stringResource(Res.string.ai_sub_vault_restore_title),
+                description = if (vaultBusy) vaultBusyLabel else (vaultRestoreStatus ?: stringResource(Res.string.ai_sub_vault_restore_desc)),
+                enabled = !vaultBusy,
+                isTablet = isTablet,
+                onClick = { activeDialog = MobileAiSettingsDialog.VAULT_RESTORE },
+            )
+
+            val maskedJevKey = remember(settings.hasJevKey) {
+                if (settings.hasJevKey) {
+                    AiSubtitlePreferencesRepository.maskKey(AiSubtitlePreferencesRepository.getJevApiKey())
+                } else {
+                    ""
+                }
+            }
+            val jevTestingLabel = stringResource(Res.string.ai_sub_testing)
+            val jevTestDescDefault = stringResource(Res.string.jev_test_desc)
+            val jevTestFailPrefix = stringResource(Res.string.jev_test_failed_prefix)
             SettingsGroupDivider(isTablet = isTablet)
             SettingsSwitchRow(
-                title = "AI For You Picks (TypeSafe Jev)",
-                description = "Automatically rank movies & shows inside every Collection folder for your taste.",
+                title = stringResource(Res.string.jev_enable_title),
+                description = stringResource(Res.string.jev_enable_desc),
                 checked = settings.jevRecommendationsEnabled,
-                enabled = enabled,
+                enabled = true,
                 isTablet = isTablet,
                 onCheckedChange = AiSubtitlePreferencesRepository::setJevRecommendationsEnabled,
             )
 
             SettingsGroupDivider(isTablet = isTablet)
             SettingsNavigationRow(
-                title = "TypeSafe Jev API Key",
-                description = if (settings.hasJevKey) {
-                    AiSubtitlePreferencesRepository.maskKey(AiSubtitlePreferencesRepository.getJevApiKey())
-                } else {
-                    "Not set — saved locally & synced encrypted via AI Vault"
-                },
-                enabled = enabled,
+                title = stringResource(Res.string.jev_apikey_title),
+                description = maskedJevKey.ifBlank { stringResource(Res.string.jev_apikey_not_set) },
+                enabled = true,
                 isTablet = isTablet,
                 onClick = { activeDialog = MobileAiSettingsDialog.JEV_API_KEY },
             )
@@ -353,13 +362,13 @@ internal fun AiSubtitlePlaybackSettingsSection(
             if (settings.hasJevKey) {
                 SettingsGroupDivider(isTablet = isTablet)
                 SettingsNavigationRow(
-                    title = "Test TypeSafe Jev Connection",
+                    title = stringResource(Res.string.jev_test_title),
                     description = when {
-                        jevTesting -> "Testing…"
+                        jevTesting -> jevTestingLabel
                         jevTestStatus != null -> jevTestStatus!!
-                        else -> "Verify your TypeSafe Jev API key (~150-300ms)"
+                        else -> jevTestDescDefault
                     },
-                    enabled = enabled && !jevTesting,
+                    enabled = !jevTesting,
                     isTablet = isTablet,
                     onClick = {
                         val key = AiSubtitlePreferencesRepository.getJevApiKey().orEmpty()
@@ -369,8 +378,8 @@ internal fun AiSubtitlePlaybackSettingsSection(
                             val res = JevRecommendationService.testConnection(key)
                             jevTesting = false
                             jevTestStatus = res.fold(
-                                onSuccess = { (ms, _) -> "Jev OK (${ms}ms)" },
-                                onFailure = { "Jev failed: ${it.message ?: ""}".trim() }
+                                onSuccess = { (ms, _) -> getString(Res.string.jev_test_success, ms) },
+                                onFailure = { "$jevTestFailPrefix ${it.message ?: ""}".trim() }
                             )
                         }
                     },
@@ -393,6 +402,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                             onClick = {
                                 AiSubtitlePreferencesRepository.setProvider(provider)
                                 testStatus = null
+                                refreshModelsStatus = null
                                 activeDialog = null
                             },
                         )
@@ -549,6 +559,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
             val (curIn, curOut) = AiSubtitleModels.pricingFor(settings.provider, settings.modelId)
             var inText by remember(settings.provider, settings.modelId) { mutableStateOf(curIn.toString()) }
             var outText by remember(settings.provider, settings.modelId) { mutableStateOf(curOut.toString()) }
+            var priceError by remember(settings.provider, settings.modelId) { mutableStateOf(false) }
             DialogSurface(
                 onDismissRequest = { activeDialog = null },
                 title = stringResource(Res.string.ai_sub_edit_price_title),
@@ -557,18 +568,33 @@ internal fun AiSubtitlePlaybackSettingsSection(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = inText,
-                        onValueChange = { inText = it },
+                        onValueChange = {
+                            inText = it
+                            priceError = false
+                        },
                         singleLine = true,
+                        isError = priceError,
                         label = { Text(stringResource(Res.string.ai_sub_price_input_label)) },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = outText,
-                        onValueChange = { outText = it },
+                        onValueChange = {
+                            outText = it
+                            priceError = false
+                        },
                         singleLine = true,
+                        isError = priceError,
                         label = { Text(stringResource(Res.string.ai_sub_price_output_label)) },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (priceError) {
+                        Text(
+                            text = stringResource(Res.string.ai_sub_price_invalid),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                     DialogButtons {
                         DialogButton(
                             text = stringResource(Res.string.ai_sub_clear),
@@ -582,11 +608,13 @@ internal fun AiSubtitlePlaybackSettingsSection(
                             text = stringResource(Res.string.ai_sub_save),
                             style = DialogButtonStyle.Primary,
                             onClick = {
-                                val inVal = inText.replace('$', ' ').trim().toDoubleOrNull()
-                                val outVal = outText.replace('$', ' ').trim().toDoubleOrNull()
+                                val inVal = inText.replace('$', ' ').replace(',', '.').trim().toDoubleOrNull()
+                                val outVal = outText.replace('$', ' ').replace(',', '.').trim().toDoubleOrNull()
                                 if (inVal != null && outVal != null && inVal >= 0.0 && outVal >= 0.0) {
                                     AiSubtitlePreferencesRepository.setCustomPrice(settings.provider, settings.modelId, inVal, outVal)
                                     activeDialog = null
+                                } else {
+                                    priceError = true
                                 }
                             },
                         )
@@ -604,11 +632,10 @@ internal fun AiSubtitlePlaybackSettingsSection(
                 message = stringResource(Res.string.ai_sub_vault_pin_hint),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedTextField(
+                    SettingsSecretTextField(
                         value = pin,
                         onValueChange = { pin = it },
-                        singleLine = true,
-                        label = { Text("Vault PIN / Passphrase") },
+                        label = stringResource(Res.string.ai_sub_vault_pin_label),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     DialogButtons {
@@ -626,7 +653,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                                 scope.launch {
                                     val res = AiSubtitleEncryptedVault.uploadVault(pin)
                                     vaultBusy = false
-                                    vaultStatus = res.fold(
+                                    vaultSaveStatus = res.fold(
                                         onSuccess = { "$savedPrefix $it" },
                                         onFailure = { "$failPrefix ${it.message ?: ""}".trim() }
                                     )
@@ -647,11 +674,10 @@ internal fun AiSubtitlePlaybackSettingsSection(
                 message = stringResource(Res.string.ai_sub_vault_pin_hint),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedTextField(
+                    SettingsSecretTextField(
                         value = pin,
                         onValueChange = { pin = it },
-                        singleLine = true,
-                        label = { Text("Vault PIN / Passphrase") },
+                        label = stringResource(Res.string.ai_sub_vault_pin_label),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     DialogButtons {
@@ -661,7 +687,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                             onClick = { activeDialog = null },
                         )
                         DialogButton(
-                            text = stringResource(Res.string.ai_sub_save),
+                            text = stringResource(Res.string.ai_sub_restore),
                             style = DialogButtonStyle.Primary,
                             onClick = {
                                 activeDialog = null
@@ -669,7 +695,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                                 scope.launch {
                                     val res = AiSubtitleEncryptedVault.restoreVault(pin)
                                     vaultBusy = false
-                                    vaultStatus = res.fold(
+                                    vaultRestoreStatus = res.fold(
                                         onSuccess = { "$restoredPrefix $it" },
                                         onFailure = { "$failPrefix ${it.message ?: ""}".trim() }
                                     )
@@ -775,16 +801,15 @@ internal fun AiSubtitlePlaybackSettingsSection(
             }
             DialogSurface(
                 onDismissRequest = { activeDialog = null },
-                title = "TypeSafe Jev API Key",
-                message = "Saved locally and synced encrypted via your AI Vault.",
+                title = stringResource(Res.string.jev_apikey_title),
+                message = stringResource(Res.string.jev_apikey_dialog_message),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    OutlinedTextField(
+                    SettingsSecretTextField(
                         value = jevInput,
                         onValueChange = { jevInput = it },
-                        singleLine = true,
+                        label = stringResource(Res.string.jev_apikey_placeholder),
                         modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("ts_...") },
                     )
                     DialogButtons {
                         DialogButton(
@@ -793,6 +818,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                             onClick = {
                                 AiSubtitlePreferencesRepository.setJevApiKey(null)
                                 JevRecommendationService.clearCache()
+                                jevTestStatus = null
                                 activeDialog = null
                             },
                         )
@@ -807,6 +833,7 @@ internal fun AiSubtitlePlaybackSettingsSection(
                             onClick = {
                                 AiSubtitlePreferencesRepository.setJevApiKey(jevInput)
                                 JevRecommendationService.clearCache()
+                                jevTestStatus = null
                                 activeDialog = null
                             },
                         )

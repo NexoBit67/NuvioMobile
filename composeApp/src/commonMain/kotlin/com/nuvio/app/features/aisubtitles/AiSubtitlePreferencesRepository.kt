@@ -1,5 +1,7 @@
 package com.nuvio.app.features.aisubtitles
 
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,6 +27,8 @@ data class AiSubtitleSettings(
             (provider != AiProvider.CUSTOM || customBaseUrl.isNotBlank())
 }
 
+internal expect fun platformSecureRandomBytes(size: Int): ByteArray
+
 /** Platform storage callbacks injected on Android & iOS (device-local, never cloud-synced). */
 internal interface AiSubtitlePlatformStorage {
     fun getBoolean(key: String, default: Boolean): Boolean
@@ -39,6 +43,10 @@ internal interface AiSubtitlePlatformStorage {
     fun clearCacheFiles(): Int
     /** Writes a temporary UTF-8 .srt file and returns its `file://` URI for the player engine. */
     fun writeTempSubtitleFile(name: String, srtContent: String): String?
+    /** Deletes temporary `ai_*.srt` live subtitle files except [keepFileName]. */
+    fun clearTempSubtitleFiles(keepFileName: String? = null) {}
+    /** Cryptographically secure random bytes backed by the platform CSPRNG. */
+    fun secureRandomBytes(size: Int): ByteArray = platformSecureRandomBytes(size)
     /** Optional hardware-accelerated PBKDF2+AES-256-GCM vault envelope encryption/decryption. */
     fun encryptVaultEnvelope(plaintext: String, passphrase: String): String? = null
     fun decryptVaultEnvelope(envelopeJson: String, passphrase: String): String? = null
@@ -64,6 +72,7 @@ internal object AiSubtitlePreferencesRepository {
     private const val KEY_LIVE_MODELS_PREFIX = "ai_sub_live_models_"
     private const val KEY_CUSTOM_PRICES = "ai_sub_custom_prices"
 
+    private val lock = SynchronizedObject()
     private var storage: AiSubtitlePlatformStorage? = null
     private var loaded = false
 
@@ -74,36 +83,49 @@ internal object AiSubtitlePreferencesRepository {
         AiSubtitleModels.customPriceResolver = { provider, modelId ->
             _settings.value.customPrices[priceKey(provider, modelId)]
         }
+        AiSubtitleModels.livePriceResolver = { provider, modelId ->
+            val snap = _settings.value
+            val liveList = if (snap.provider == provider) {
+                snap.liveModels
+            } else {
+                synchronized(lock) { parseLiveModels(storage, provider) }
+            }
+            liveList.firstOrNull { it.id.equals(modelId, ignoreCase = true) }
+                ?.let { it.inputPerMillion to it.outputPerMillion }
+        }
     }
+
+    private fun sanitizeTsvField(value: String): String =
+        value.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ').trim()
 
     fun priceKey(provider: AiProvider, modelId: String): String =
-        "${provider.id}:${modelId.trim().lowercase()}"
+        "${provider.id}:${sanitizeTsvField(modelId).lowercase()}"
 
     fun installStorage(platformStorage: AiSubtitlePlatformStorage) {
-        storage = platformStorage
-        loaded = false
-        ensureLoaded()
+        synchronized(lock) {
+            storage = platformStorage
+            loaded = false
+            ensureLoadedLocked()
+        }
     }
 
-    internal fun platformStorage(): AiSubtitlePlatformStorage? = storage
+    internal fun platformStorage(): AiSubtitlePlatformStorage? = synchronized(lock) { storage }
 
     fun ensureLoaded() {
-        if (loaded) return
-        loaded = true
-        reload()
+        synchronized(lock) {
+            ensureLoadedLocked()
+        }
     }
 
-    private fun reload() {
-        val s = storage ?: return
-        val provider = AiProvider.fromId(s.getString(KEY_PROVIDER))
-        val withKey = AiProvider.entries.filter { s.hasSecret(KEY_SECRET_PREFIX + it.id) }.toSet()
-        val favs = s.getString(KEY_FAVORITES_PREFIX + provider.id)
-            .orEmpty()
-            .split('\n')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .distinctBy { it.lowercase() }
-        val live = s.getString(KEY_LIVE_MODELS_PREFIX + provider.id)
+    private fun ensureLoadedLocked() {
+        if (loaded) return
+        loaded = true
+        reloadLocked()
+    }
+
+    private fun parseLiveModels(s: AiSubtitlePlatformStorage?, provider: AiProvider): List<AiModelPreset> {
+        if (s == null) return emptyList()
+        return s.getString(KEY_LIVE_MODELS_PREFIX + provider.id)
             .orEmpty()
             .split('\n')
             .mapNotNull { line ->
@@ -113,11 +135,24 @@ internal object AiSubtitlePreferencesRepository {
                     provider = provider,
                     id = parts[0],
                     label = parts[1].ifBlank { parts[0] },
-                    inputPerMillion = parts[2].toDoubleOrNull() ?: 0.50,
-                    outputPerMillion = parts[3].toDoubleOrNull() ?: 2.0,
+                    inputPerMillion = parts[2].toDoubleOrNull()?.takeIf { it >= 0.0 } ?: 0.50,
+                    outputPerMillion = parts[3].toDoubleOrNull()?.takeIf { it >= 0.0 } ?: 2.0,
                 )
             }
             .take(40)
+    }
+
+    private fun reloadLocked() {
+        val s = storage ?: return
+        val provider = AiProvider.fromId(s.getString(KEY_PROVIDER))
+        val withKey = AiProvider.entries.filter { s.hasSecret(KEY_SECRET_PREFIX + it.id) }.toSet()
+        val favs = s.getString(KEY_FAVORITES_PREFIX + provider.id)
+            .orEmpty()
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+        val live = parseLiveModels(s, provider)
         val prices = buildMap<String, Pair<Double, Double>> {
             s.getString(KEY_CUSTOM_PRICES).orEmpty().split('\n').forEach { line ->
                 val parts = line.split('\t')
@@ -153,61 +188,64 @@ internal object AiSubtitlePreferencesRepository {
         return _settings.value
     }
 
-    fun setEnabled(enabled: Boolean) {
+    fun setEnabled(enabled: Boolean) = synchronized(lock) {
         storage?.putBoolean(KEY_ENABLED, enabled)
-        reload()
+        reloadLocked()
     }
 
-    fun setCloudUploadEnabled(enabled: Boolean) {
+    fun setCloudUploadEnabled(enabled: Boolean) = synchronized(lock) {
         storage?.putBoolean(KEY_CLOUD_UPLOAD, enabled)
-        reload()
+        reloadLocked()
     }
 
-    fun setJevRecommendationsEnabled(enabled: Boolean) {
+    fun setJevRecommendationsEnabled(enabled: Boolean) = synchronized(lock) {
         storage?.putBoolean(KEY_JEV_ENABLED, enabled)
-        reload()
+        reloadLocked()
     }
 
-    fun setJevApiKey(apiKey: String?) {
+    fun setJevApiKey(apiKey: String?) = synchronized(lock) {
         val trimmed = apiKey?.trim().orEmpty().ifEmpty { null }
         storage?.putSecret(KEY_JEV_SECRET, trimmed)
-        reload()
+        reloadLocked()
     }
 
-    fun getJevApiKey(): String? =
+    fun getJevApiKey(): String? = synchronized(lock) {
         storage?.getSecret(KEY_JEV_SECRET)
+    }
 
-    fun setProvider(provider: AiProvider) {
+    fun setProvider(provider: AiProvider) = synchronized(lock) {
         storage?.putString(KEY_PROVIDER, provider.id)
-        reload()
+        reloadLocked()
     }
 
-    fun setModel(modelId: String) {
-        val provider = current().provider
-        storage?.putString(KEY_MODEL_PREFIX + provider.id, modelId.trim())
-        reload()
+    fun setModel(modelId: String) = synchronized(lock) {
+        ensureLoadedLocked()
+        val provider = _settings.value.provider
+        storage?.putString(KEY_MODEL_PREFIX + provider.id, sanitizeTsvField(modelId))
+        reloadLocked()
     }
 
-    fun setCustomBaseUrl(url: String) {
+    fun setCustomBaseUrl(url: String) = synchronized(lock) {
         storage?.putString(KEY_CUSTOM_BASE_URL, url.trim().trimEnd('/'))
-        reload()
+        reloadLocked()
     }
 
-    fun setTargetLanguage(code: String) {
+    fun setTargetLanguage(code: String) = synchronized(lock) {
         storage?.putString(KEY_TARGET_LANGUAGE, code)
-        reload()
+        reloadLocked()
     }
 
-    fun setMode(mode: AiTranslationMode) {
+    fun setMode(mode: AiTranslationMode) = synchronized(lock) {
         storage?.putString(KEY_MODE, mode.id)
-        reload()
+        reloadLocked()
     }
 
-    fun toggleFavoriteModel(modelId: String): Boolean {
-        val trimmed = modelId.trim()
-        if (trimmed.isEmpty()) return false
-        val provider = current().provider
-        val existing = current().favoriteModels
+    fun toggleFavoriteModel(modelId: String): Boolean = synchronized(lock) {
+        ensureLoadedLocked()
+        val trimmed = sanitizeTsvField(modelId)
+        if (trimmed.isEmpty()) return@synchronized false
+        val provider = _settings.value.provider
+        val existing = _settings.value.favoriteModels
         val already = existing.any { it.equals(trimmed, ignoreCase = true) }
         val updated = if (already) {
             existing.filterNot { it.equals(trimmed, ignoreCase = true) }
@@ -215,46 +253,55 @@ internal object AiSubtitlePreferencesRepository {
             (listOf(trimmed) + existing).take(12)
         }
         storage?.putString(KEY_FAVORITES_PREFIX + provider.id, updated.joinToString("\n"))
-        reload()
-        return !already
+        reloadLocked()
+        !already
     }
 
-    fun setLiveModels(provider: AiProvider, models: List<AiModelPreset>) {
-        val encoded = models.take(40).joinToString("\n") {
-            "${it.id}\t${it.label.replace('\t', ' ')}\t${it.inputPerMillion}\t${it.outputPerMillion}"
-        }
+    fun setLiveModels(provider: AiProvider, models: List<AiModelPreset>) = synchronized(lock) {
+        val encoded = models.take(40).mapNotNull { model ->
+            val id = sanitizeTsvField(model.id)
+            if (id.isEmpty()) return@mapNotNull null
+            val label = sanitizeTsvField(model.label).ifEmpty { id }
+            "$id\t$label\t${model.inputPerMillion}\t${model.outputPerMillion}"
+        }.joinToString("\n")
         storage?.putString(KEY_LIVE_MODELS_PREFIX + provider.id, encoded)
-        reload()
+        reloadLocked()
     }
 
-    fun getModelForProvider(provider: AiProvider): String =
+    fun getModelForProvider(provider: AiProvider): String = synchronized(lock) {
         storage?.getString(KEY_MODEL_PREFIX + provider.id) ?: AiSubtitleModels.defaultModelFor(provider)
+    }
 
-    fun getFavoritesForProvider(provider: AiProvider): List<String> =
+    fun getFavoritesForProvider(provider: AiProvider): List<String> = synchronized(lock) {
         storage?.getString(KEY_FAVORITES_PREFIX + provider.id)
             .orEmpty()
             .split('\n')
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .distinctBy { it.lowercase() }
+    }
 
-    fun setCustomPrice(provider: AiProvider, modelId: String, inPrice: Double, outPrice: Double) {
-        if (inPrice < 0.0 || outPrice < 0.0) return
-        val updated = current().customPrices.toMutableMap()
+    fun setCustomPrice(provider: AiProvider, modelId: String, inPrice: Double, outPrice: Double) = synchronized(lock) {
+        if (inPrice < 0.0 || outPrice < 0.0) return@synchronized
+        ensureLoadedLocked()
+        val updated = _settings.value.customPrices.toMutableMap()
         updated[priceKey(provider, modelId)] = inPrice to outPrice
-        saveCustomPrices(updated)
+        saveCustomPricesLocked(updated)
     }
 
-    fun clearCustomPrice(provider: AiProvider, modelId: String) {
-        val updated = current().customPrices.toMutableMap()
+    fun clearCustomPrice(provider: AiProvider, modelId: String) = synchronized(lock) {
+        ensureLoadedLocked()
+        val updated = _settings.value.customPrices.toMutableMap()
         updated.remove(priceKey(provider, modelId))
-        saveCustomPrices(updated)
+        saveCustomPricesLocked(updated)
     }
 
-    private fun saveCustomPrices(map: Map<String, Pair<Double, Double>>) {
-        val encoded = map.entries.joinToString("\n") { (k, v) -> "$k\t${v.first}\t${v.second}" }
+    private fun saveCustomPricesLocked(map: Map<String, Pair<Double, Double>>) {
+        val encoded = map.entries.joinToString("\n") { (k, v) ->
+            "${sanitizeTsvField(k).lowercase()}\t${v.first}\t${v.second}"
+        }
         storage?.putString(KEY_CUSTOM_PRICES, encoded)
-        reload()
+        reloadLocked()
     }
 
     fun applyVaultSnapshot(
@@ -269,20 +316,39 @@ internal object AiSubtitlePreferencesRepository {
         cloudUploadEnabled: Boolean?,
         typesafeJevApiKey: String? = null,
         jevRecommendationsEnabled: Boolean? = null,
-    ) {
-        val s = storage ?: return
-        s.putBoolean(KEY_ENABLED, true)
+    ) = synchronized(lock) {
+        val s = storage ?: return@synchronized
+        ensureLoadedLocked()
+        if (apiKeys.isNotEmpty()) {
+            s.putBoolean(KEY_ENABLED, true)
+        }
         if (provider != null) s.putString(KEY_PROVIDER, provider.id)
-        for ((p, m) in models) s.putString(KEY_MODEL_PREFIX + p.id, m.trim())
-        for ((p, favs) in favorites) s.putString(KEY_FAVORITES_PREFIX + p.id, favs.take(12).joinToString("\n"))
+        for ((p, m) in models) {
+            val cleanModel = sanitizeTsvField(m)
+            if (cleanModel.isNotEmpty()) s.putString(KEY_MODEL_PREFIX + p.id, cleanModel)
+        }
+        for ((p, favs) in favorites) {
+            val cleanFavs = favs.map(::sanitizeTsvField).filter { it.isNotEmpty() }.distinctBy { it.lowercase() }.take(12)
+            s.putString(KEY_FAVORITES_PREFIX + p.id, cleanFavs.joinToString("\n"))
+        }
         if (customBaseUrl != null) s.putString(KEY_CUSTOM_BASE_URL, customBaseUrl.trim().trimEnd('/'))
         if (targetLanguage != null) s.putString(KEY_TARGET_LANGUAGE, targetLanguage)
         if (mode != null) s.putString(KEY_MODE, mode.id)
         if (cloudUploadEnabled != null) s.putBoolean(KEY_CLOUD_UPLOAD, cloudUploadEnabled)
         if (jevRecommendationsEnabled != null) s.putBoolean(KEY_JEV_ENABLED, jevRecommendationsEnabled)
         if (customPrices.isNotEmpty()) {
-            val merged = current().customPrices.toMutableMap().apply { putAll(customPrices) }
-            s.putString(KEY_CUSTOM_PRICES, merged.entries.joinToString("\n") { (k, v) -> "$k\t${v.first}\t${v.second}" })
+            val merged = _settings.value.customPrices.toMutableMap().apply {
+                for ((k, v) in customPrices) {
+                    val cleanKey = sanitizeTsvField(k).lowercase()
+                    if (cleanKey.isNotEmpty() && v.first >= 0.0 && v.second >= 0.0) {
+                        put(cleanKey, v)
+                    }
+                }
+            }
+            s.putString(
+                KEY_CUSTOM_PRICES,
+                merged.entries.joinToString("\n") { (k, v) -> "${sanitizeTsvField(k).lowercase()}\t${v.first}\t${v.second}" },
+            )
         }
         for ((p, key) in apiKeys) {
             s.putSecret(KEY_SECRET_PREFIX + p.id, key.trim().ifEmpty { null })
@@ -290,17 +356,18 @@ internal object AiSubtitlePreferencesRepository {
         if (!typesafeJevApiKey.isNullOrBlank()) {
             s.putSecret(KEY_JEV_SECRET, typesafeJevApiKey.trim())
         }
-        reload()
+        reloadLocked()
     }
 
-    fun setApiKey(provider: AiProvider, apiKey: String?) {
+    fun setApiKey(provider: AiProvider, apiKey: String?) = synchronized(lock) {
         val trimmed = apiKey?.trim().orEmpty().ifEmpty { null }
         storage?.putSecret(KEY_SECRET_PREFIX + provider.id, trimmed)
-        reload()
+        reloadLocked()
     }
 
-    fun getApiKey(provider: AiProvider): String? =
+    fun getApiKey(provider: AiProvider): String? = synchronized(lock) {
         storage?.getSecret(KEY_SECRET_PREFIX + provider.id)
+    }
 
     fun baseUrlFor(settings: AiSubtitleSettings): String =
         if (settings.provider == AiProvider.CUSTOM) settings.customBaseUrl else settings.provider.defaultBaseUrl

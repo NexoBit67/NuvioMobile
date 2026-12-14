@@ -1,6 +1,6 @@
 package com.nuvio.app.features.aisubtitles
 
-import com.nuvio.app.core.network.createApiHttpClient
+import com.nuvio.app.core.network.createAiHttpClient
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
@@ -10,12 +10,14 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -56,12 +58,12 @@ class AiTranslationClient(
         var lastError: Exception? = null
         repeat(MAX_ATTEMPTS) { attempt ->
             try {
-                val raw = complete(config, system, user)
+                val raw = complete(config, system, user, expectJson = true)
                 val parsed = parseTranslationArray(raw)
                 if (parsed.size == request.lines.size) return parsed
-                if (parsed.size > request.lines.size) return parsed.take(request.lines.size)
-                if (attempt == MAX_ATTEMPTS - 1 && parsed.isNotEmpty()) {
-                    return parsed + request.lines.drop(parsed.size)
+                if (attempt == MAX_ATTEMPTS - 1) {
+                    if (parsed.size > request.lines.size) return parsed.take(request.lines.size)
+                    if (parsed.isNotEmpty()) return parsed + request.lines.drop(parsed.size)
                 }
                 lastError = AiTranslationException("Model returned ${parsed.size}/${request.lines.size} lines")
             } catch (e: AiTranslationException) {
@@ -69,18 +71,31 @@ class AiTranslationClient(
                 val retryable = e.httpCode == null || e.httpCode in RETRYABLE_CODES
                 if (!retryable) throw e
             }
-            delay(RETRY_DELAY_MS * (attempt + 1))
+            if (attempt < MAX_ATTEMPTS - 1) {
+                delay(RETRY_DELAY_MS * (attempt + 1))
+            }
         }
         throw lastError ?: AiTranslationException("Translation failed")
     }
 
-    suspend fun testConnection(config: AiClientConfig): Result<String> = runCatching {
-        complete(config, "Reply with the single word OK.", "Say OK").trim().take(40)
+    suspend fun testConnection(config: AiClientConfig): Result<String> = try {
+        val reply = complete(
+            config = config,
+            system = "Reply with the single word OK.",
+            user = "Say OK",
+            expectJson = false,
+        ).trim().take(40)
+        Result.success(reply)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
     }
 
-    suspend fun fetchLatestModels(config: AiClientConfig, limit: Int = 4): Result<List<AiModelPreset>> = runCatching {
+    suspend fun fetchLatestModels(config: AiClientConfig, limit: Int = 4): Result<List<AiModelPreset>> = try {
         val base = config.baseUrl.trimEnd('/')
-        val response = httpClient.get("$base/models") {
+        val url = if (config.provider == AiProvider.GEMINI) "$base/models?pageSize=1000" else "$base/models"
+        val response = httpClient.get(url) {
             when (config.provider) {
                 AiProvider.GEMINI -> header("x-goog-api-key", config.apiKey)
                 AiProvider.ANTHROPIC -> {
@@ -99,16 +114,25 @@ class AiTranslationClient(
         }
         val models = AiSubtitleModels.selectTopLatestModels(config.provider, body, limit)
         if (models.isEmpty()) throw AiTranslationException("No compatible text models returned")
-        models
+        Result.success(models)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
     }
 
-    private suspend fun complete(config: AiClientConfig, system: String, user: String): String {
+    private suspend fun complete(
+        config: AiClientConfig,
+        system: String,
+        user: String,
+        expectJson: Boolean = true,
+    ): String {
         val useTemperature = supportsCustomTemperature(config.modelId)
         return try {
-            executeComplete(config, system, user, includeTemperature = useTemperature)
+            executeComplete(config, system, user, includeTemperature = useTemperature, expectJson = expectJson)
         } catch (e: AiTranslationException) {
             if (useTemperature && isUnsupportedTemperatureError(e)) {
-                executeComplete(config, system, user, includeTemperature = false)
+                executeComplete(config, system, user, includeTemperature = false, expectJson = expectJson)
             } else {
                 throw e
             }
@@ -119,12 +143,14 @@ class AiTranslationClient(
         config: AiClientConfig,
         system: String,
         user: String,
-        includeTemperature: Boolean
+        includeTemperature: Boolean,
+        expectJson: Boolean,
     ): String {
         val base = config.baseUrl.trimEnd('/')
-        val response = try {
-            when (config.provider) {
+        val (statusCode, isSuccess, body) = try {
+            val response = when (config.provider) {
                 AiProvider.GEMINI -> {
+                    val modelId = config.modelId.trim().removePrefix("models/")
                     val payload = buildJsonObject {
                         putJsonObject("systemInstruction") {
                             putJsonArray("parts") { add(buildJsonObject { put("text", system) }) }
@@ -137,10 +163,10 @@ class AiTranslationClient(
                         }
                         putJsonObject("generationConfig") {
                             if (includeTemperature) put("temperature", 0.2)
-                            put("responseMimeType", "application/json")
+                            if (expectJson) put("responseMimeType", "application/json")
                         }
                     }
-                    httpClient.post("$base/models/${config.modelId}:generateContent") {
+                    httpClient.post("$base/models/$modelId:generateContent") {
                         header("x-goog-api-key", config.apiKey)
                         contentType(ContentType.Application.Json)
                         setBody(payload.toString())
@@ -183,14 +209,16 @@ class AiTranslationClient(
                     }
                 }
             }
+            Triple(response.status.value, response.status.isSuccess(), response.bodyAsText())
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             throw AiTranslationException("Network error: ${e.message}", cause = e)
         }
-        val body = response.bodyAsText()
-        if (!response.status.isSuccess()) {
+        if (!isSuccess) {
             throw AiTranslationException(
-                "HTTP ${response.status.value}: ${extractErrorMessage(body)}",
-                httpCode = response.status.value
+                "HTTP $statusCode: ${extractErrorMessage(body)}",
+                httpCode = statusCode
             )
         }
         return extractReplyText(config.provider, body)
@@ -206,11 +234,13 @@ class AiTranslationClient(
             when (provider) {
                 AiProvider.GEMINI -> root["candidates"]!!.jsonArray[0].jsonObject["content"]!!
                     .jsonObject["parts"]!!.jsonArray
+                    .filter { it.jsonObject["thought"]?.jsonPrimitive?.booleanOrNull != true }
                     .joinToString("") { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty() }
                 AiProvider.ANTHROPIC -> root["content"]!!.jsonArray
+                    .filter { it.jsonObject["type"]?.jsonPrimitive?.contentOrNull == "text" }
                     .joinToString("") { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull.orEmpty() }
                 else -> root["choices"]!!.jsonArray[0].jsonObject["message"]!!
-                    .jsonObject["content"]!!.jsonPrimitive.content
+                    .jsonObject["content"]?.jsonPrimitive?.contentOrNull.orEmpty()
             }
         } catch (e: Exception) {
             throw AiTranslationException("Unexpected response format", cause = e)
@@ -233,7 +263,7 @@ class AiTranslationClient(
         private const val MAX_ATTEMPTS = 3
         private const val RETRY_DELAY_MS = 1_200L
         private val RETRYABLE_CODES = setOf(408, 429, 500, 502, 503, 504, 529)
-        private val FIXED_TEMPERATURE_PREFIXES = listOf("gpt-5", "o1", "o3", "o4")
+        private val FIXED_TEMPERATURE_PREFIXES = listOf("gpt-5", "gpt-6", "o1", "o3", "o4")
 
         internal fun supportsCustomTemperature(modelId: String): Boolean {
             val normalized = modelId.trim().lowercase()
@@ -248,7 +278,7 @@ class AiTranslationClient(
         internal fun isUnsupportedTemperatureError(error: AiTranslationException): Boolean =
             error.httpCode == 400 && error.message?.contains("temperature", ignoreCase = true) == true
 
-        private val sharedHttpClient: HttpClient by lazy { createApiHttpClient() }
+        private val sharedHttpClient: HttpClient by lazy { createAiHttpClient() }
 
         internal fun buildSystemPrompt(request: AiTranslationRequest): String = buildString {
             append("You are a professional subtitle translator. Translate each subtitle line into ")
@@ -278,26 +308,35 @@ class AiTranslationClient(
             var text = raw.trim()
             val fence = Regex("```(?:json)?\\s*([\\s\\S]*?)```").find(text)
             if (fence != null) text = fence.groupValues[1].trim()
-            val start = text.indexOfFirst { it == '[' || it == '{' }
-            if (start > 0) text = text.substring(start)
-            val element: JsonElement = try {
-                json.parseToJsonElement(text)
-            } catch (_: Exception) {
-                val end = text.lastIndexOf(']')
-                val open = text.indexOf('[')
-                if (open < 0 || end <= open) throw AiTranslationException("Model reply is not JSON")
-                try {
-                    json.parseToJsonElement(text.substring(open, end + 1))
-                } catch (e: Exception) {
-                    throw AiTranslationException("Model reply is not JSON", cause = e)
-                }
-            }
-            val array = when (element) {
+
+            fun extractArray(element: JsonElement): JsonArray? = when (element) {
                 is JsonArray -> element
                 is JsonObject -> element.values.firstOrNull { it is JsonArray } as? JsonArray
-                    ?: throw AiTranslationException("Model reply has no array")
-                else -> throw AiTranslationException("Model reply has no array")
+                else -> null
             }
+
+            fun tryParseArray(candidate: String): JsonArray? = runCatching {
+                extractArray(json.parseToJsonElement(candidate))
+            }.getOrNull()
+
+            val array: JsonArray = tryParseArray(text)
+                ?: extractBalancedJsonCandidates(text).asReversed().firstNotNullOfOrNull(::tryParseArray)
+                ?: run {
+                    val lastClose = text.lastIndexOf(']')
+                    if (lastClose <= 0) {
+                        null
+                    } else {
+                        var found: JsonArray? = null
+                        var idx = text.lastIndexOf('[', lastClose)
+                        while (idx >= 0 && found == null) {
+                            found = tryParseArray(text.substring(idx, lastClose + 1))
+                            idx = text.lastIndexOf('[', idx - 1)
+                        }
+                        found
+                    }
+                }
+                ?: throw AiTranslationException("Model reply is not JSON")
+
             return array.map { item ->
                 when (item) {
                     is JsonPrimitive -> item.contentOrNull.orEmpty()
@@ -306,6 +345,44 @@ class AiTranslationClient(
                     else -> item.toString()
                 }
             }
+        }
+
+        private fun extractBalancedJsonCandidates(text: String): List<String> {
+            val results = mutableListOf<String>()
+            var depth = 0
+            var start = -1
+            var inString = false
+            var escaped = false
+            for (i in text.indices) {
+                val c = text[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (c == '\\') {
+                        escaped = true
+                    } else if (c == '"') {
+                        inString = false
+                    }
+                    continue
+                }
+                when (c) {
+                    '"' -> if (depth > 0) inString = true
+                    '[', '{' -> {
+                        if (depth == 0) start = i
+                        depth++
+                    }
+                    ']', '}' -> {
+                        if (depth > 0) {
+                            depth--
+                            if (depth == 0 && start >= 0) {
+                                results += text.substring(start, i + 1)
+                                start = -1
+                            }
+                        }
+                    }
+                }
+            }
+            return results
         }
     }
 }

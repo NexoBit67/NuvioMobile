@@ -5,7 +5,7 @@ import kotlinx.serialization.json.Json
 
 /** One source subtitle cue. */
 data class AiSourceCue(val startMs: Long, val endMs: Long, val text: String) {
-    val key: String get() = "$startMs:$endMs"
+    val key: String get() = "$startMs:$endMs:${text.hashCode()}"
 }
 
 @Serializable

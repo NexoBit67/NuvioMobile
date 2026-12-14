@@ -7,9 +7,15 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class AiSubtitleTranslationTest {
@@ -105,5 +111,151 @@ class AiSubtitleTranslationTest {
             client.translate(AiClientConfig(AiProvider.ANTHROPIC, "k3", "claude-3-5-haiku-latest", "https://mock.local/v1"), req)
         )
         assertEquals(3, seenPaths.size)
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    @Test
+    fun encryptedVault_roundtripAndInvalidIvRejection() {
+        val payload = """{"v":1,"provider":"gemini","apiKeys":{"gemini":"secret-key-123"}}"""
+        val envelope = AiSubtitleEncryptedVault.encryptEnvelopePure(payload, "my-pin-2026")
+        val decrypted = AiSubtitleEncryptedVault.decryptEnvelopePure(envelope, "my-pin-2026")
+        assertEquals(payload, decrypted)
+
+        // Wrong PIN fails authentication tag check
+        assertFailsWith<IllegalStateException> {
+            AiSubtitleEncryptedVault.decryptEnvelopePure(envelope, "wrong-pin")
+        }
+
+        // Invalid IV length (not 12 bytes) is rejected
+        val badIvEnvelope = buildJsonObject {
+            envelope.forEach { (k, v) -> put(k, v) }
+            put("iv", Base64.encode(ByteArray(8) { 1 }))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AiSubtitleEncryptedVault.decryptEnvelopePure(badIvEnvelope, "my-pin-2026")
+        }
+
+        // Unsupported algorithm is rejected
+        val badAlgEnvelope = buildJsonObject {
+            envelope.forEach { (k, v) -> put(k, v) }
+            put("alg", "AES-128-CBC")
+        }
+        assertFailsWith<IllegalArgumentException> {
+            AiSubtitleEncryptedVault.decryptEnvelopePure(badAlgEnvelope, "my-pin-2026")
+        }
+    }
+
+    @Test
+    fun selectTopLatestModels_rejectsNegativeOpenRouterPricesAndKeepsBareOSeries() {
+        val openRouterJson = """
+            {
+              "data": [
+                {"id": "vendor/dynamic-model", "name": "Dynamic", "created": 200, "pricing": {"prompt": "-1", "completion": "-1"}},
+                {"id": "vendor/free-model", "name": "Free", "created": 100, "pricing": {"prompt": "0", "completion": "0"}}
+              ]
+            }
+        """.trimIndent()
+        val orModels = AiSubtitleModels.selectTopLatestModels(AiProvider.OPENROUTER, openRouterJson, limit = 10)
+        assertEquals(2, orModels.size)
+        assertTrue(orModels[0].inputPerMillion >= 0.0)
+        assertTrue(orModels[0].outputPerMillion >= 0.0)
+        assertEquals(0.50, orModels[0].inputPerMillion)
+        assertEquals(2.0, orModels[0].outputPerMillion)
+        assertEquals(0.0, orModels[1].inputPerMillion)
+        assertEquals(0.0, orModels[1].outputPerMillion)
+
+        val openAiJson = """
+            {
+              "data": [
+                {"id": "o1", "created": 100},
+                {"id": "o3", "created": 200},
+                {"id": "o4", "created": 300},
+                {"id": "o4-mini", "created": 400},
+                {"id": "omni-moderation-latest", "created": 500}
+              ]
+            }
+        """.trimIndent()
+        val oaModels = AiSubtitleModels.selectTopLatestModels(AiProvider.OPENAI, openAiJson, limit = 10)
+        val oaIds = oaModels.map { it.id }.toSet()
+        assertTrue("o1" in oaIds)
+        assertTrue("o3" in oaIds)
+        assertTrue("o4" in oaIds)
+        assertTrue("o4-mini" in oaIds)
+        assertFalse("omni-moderation-latest" in oaIds)
+    }
+
+    @Test
+    fun simultaneousCues_preserveDistinctKeys() {
+        val cueA = AiSourceCue(startMs = 10_000L, endMs = 12_000L, text = "Speaker A")
+        val cueB = AiSourceCue(startMs = 10_000L, endMs = 12_000L, text = "Speaker B")
+        assertNotEquals(cueA.key, cueB.key)
+
+        val translated = mapOf(
+            cueA.key to "דובר א",
+            cueB.key to "דובר ב",
+        )
+        val srt = AiBatchPlanner.buildSrt(listOf(cueA, cueB), translated)
+        assertTrue(srt.contains("דובר א"))
+        assertTrue(srt.contains("דובר ב"))
+    }
+
+    @Test
+    fun subtitleModels_normalizesIso6392AndDetectsRtl() {
+        assertEquals("fa", AiSubtitleModels.normalizeLanguageCode("fas"))
+        assertEquals("fa", AiSubtitleModels.normalizeLanguageCode("per"))
+        assertEquals("es", AiSubtitleModels.normalizeLanguageCode("spa"))
+        assertEquals("de", AiSubtitleModels.normalizeLanguageCode("deu"))
+        assertEquals("de", AiSubtitleModels.normalizeLanguageCode("ger"))
+        assertEquals("fr", AiSubtitleModels.normalizeLanguageCode("fra"))
+        assertEquals("fr", AiSubtitleModels.normalizeLanguageCode("fre"))
+        assertEquals("ur", AiSubtitleModels.normalizeLanguageCode("urd"))
+        assertEquals("yi", AiSubtitleModels.normalizeLanguageCode("yid"))
+        assertEquals("ja", AiSubtitleModels.normalizeLanguageCode("jpn"))
+        assertEquals("ko", AiSubtitleModels.normalizeLanguageCode("kor"))
+        assertEquals("zh", AiSubtitleModels.normalizeLanguageCode("zho"))
+
+        assertTrue(AiSubtitleModels.isRtl("fas"))
+        assertTrue(AiSubtitleModels.isRtl("per"))
+        assertTrue(AiSubtitleModels.isRtl("urd"))
+        assertTrue(AiSubtitleModels.isRtl("yid"))
+        assertTrue(AiSubtitleModels.isRtl("heb"))
+        assertFalse(AiSubtitleModels.isRtl("spa"))
+        assertFalse(AiSubtitleModels.isRtl("deu"))
+    }
+
+    @Test
+    fun parseTranslationArray_ignoresLeadingBracketedProse() {
+        val reply = "Note [1]: translated subtitles:\n[\"שלום\", \"עולם\"]"
+        assertEquals(listOf("שלום", "עולם"), AiTranslationClient.parseTranslationArray(reply))
+    }
+
+    @Test
+    fun translationClient_skipsGeminiThoughtsAndDisablesJsonMimeOnTestConnection() = runTest {
+        var lastBody = ""
+        var lastPath = ""
+        val engine = MockEngine { req ->
+            lastPath = req.url.encodedPath
+            lastBody = req.body.toByteArray().decodeToString()
+            val body = if (lastBody.contains("Say OK")) {
+                """{"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking..."},{"text":"OK"}]}}]}"""
+            } else {
+                """{"candidates":[{"content":{"parts":[{"thought":true,"text":"[\"wrong\"]"},{"text":"[\"שלום\"]"}]}}]}"""
+            }
+            respond(body, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val client = AiTranslationClient(HttpClient(engine))
+        val cfg = AiClientConfig(AiProvider.GEMINI, "k1", "models/gemini-2.5-flash", "https://mock.local/v1beta")
+
+        val testRes = client.testConnection(cfg)
+        assertTrue(testRes.isSuccess)
+        assertEquals("OK", testRes.getOrNull())
+        assertFalse(lastBody.contains("responseMimeType"))
+        assertEquals("/v1beta/models/gemini-2.5-flash:generateContent", lastPath)
+
+        val target = AiSubtitleModels.resolveTargetLanguage("he", null)
+        val req = AiTranslationRequest(listOf("Hello"), emptyList(), target, "en", null)
+        assertEquals(listOf("שלום"), client.translate(cfg, req))
+        assertTrue(lastBody.contains("responseMimeType"))
+        assertFalse(AiTranslationClient.supportsCustomTemperature("gpt-6-mini"))
     }
 }

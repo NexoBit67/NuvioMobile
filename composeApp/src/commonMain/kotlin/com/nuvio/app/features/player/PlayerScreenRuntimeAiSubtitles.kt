@@ -16,9 +16,13 @@ import com.nuvio.app.features.aisubtitles.AiTranslationClient
 import com.nuvio.app.features.aisubtitles.AiTranslationMode
 import com.nuvio.app.features.aisubtitles.AiTranslationRequest
 import com.nuvio.app.features.autosync.EmbeddedSubtitleCueStore
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,6 +64,12 @@ internal data class AiTranslationPlan(
     val cachedCues: Int,
     val estimate: AiCostEstimator.Estimate,
     val isApproximate: Boolean,
+    val mediaId: String?,
+    val contentType: String?,
+    val seasonNumber: Int?,
+    val episodeNumber: Int?,
+    val episodeTitle: String?,
+    val playbackKey: PlaybackKey,
 )
 
 internal sealed class AiAnalyzeResult {
@@ -80,22 +90,40 @@ internal data class AiSubtitleStatus(
 
 /** Single active AI translation session for the mobile player. */
 internal object AiSubtitleSession {
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val stateLock = SynchronizedObject()
     private val _status = MutableStateFlow<AiSubtitleStatus?>(null)
     val status: StateFlow<AiSubtitleStatus?> = _status.asStateFlow()
 
     internal var job: Job? = null
     internal var activeSessionId: Int = 0
     internal var activeSyntheticSelectionKey: String? = null
+    internal var activeTempFileName: String? = null
 
-    fun nextSessionId(): Int = ++activeSessionId
+    fun nextSessionId(): Int = synchronized(stateLock) { ++activeSessionId }
+
+    fun setActiveTempFileName(fileName: String?) = synchronized(stateLock) {
+        activeTempFileName = fileName
+    }
 
     fun update(transform: (AiSubtitleStatus?) -> AiSubtitleStatus?) = _status.update(transform)
 
-    fun stop() {
-        job?.cancel()
-        job = null
-        activeSyntheticSelectionKey = null
+    fun stop(clearTempFiles: Boolean = true) {
+        val hadActive = synchronized(stateLock) {
+            val active = job != null || activeSyntheticSelectionKey != null || activeTempFileName != null
+            job?.cancel()
+            job = null
+            activeSyntheticSelectionKey = null
+            activeTempFileName = null
+            active
+        }
         _status.value = null
+        if (clearTempFiles && hadActive) {
+            cleanupScope.launch {
+                val keep = synchronized(stateLock) { activeTempFileName }
+                AiSubtitlePreferencesRepository.platformStorage()?.clearTempSubtitleFiles(keepFileName = keep)
+            }
+        }
     }
 }
 
@@ -144,7 +172,7 @@ internal suspend fun PlayerScreenRuntime.analyzeAiSubtitleTranslation(
 
     val sourceUrlForKey = if (live) (p2pResolvedSourceUrl ?: activeSourceUrl) else ""
     val cacheKey = AiSubtitleCache.cacheKey("${source.identity}|$sourceUrlForKey", target.code, settings.modelId)
-    val cached = AiSubtitleCache.load(cacheKey)
+    val cached = withContext(Dispatchers.Default) { AiSubtitleCache.load(cacheKey) }
     val pendingTexts = cues.filter { cached[it.key] == null }.map { it.text }
 
     var estimateTexts = pendingTexts
@@ -163,6 +191,8 @@ internal suspend fun PlayerScreenRuntime.analyzeAiSubtitleTranslation(
     }
 
     val estimate = AiCostEstimator.estimate(estimateTexts, settings.provider, settings.modelId, target.code)
+    val capturedMediaId = activeVideoId?.takeIf { it.isNotBlank() } ?: parentMetaId.takeIf { it.isNotBlank() }
+    val capturedContentType = contentType?.takeIf { it.isNotBlank() } ?: parentMetaType.takeIf { it.isNotBlank() }
     return AiAnalyzeResult.Ready(
         AiTranslationPlan(
             source = source,
@@ -178,6 +208,12 @@ internal suspend fun PlayerScreenRuntime.analyzeAiSubtitleTranslation(
             cachedCues = cues.count { cached[it.key] != null },
             estimate = estimate,
             isApproximate = approximate,
+            mediaId = capturedMediaId,
+            contentType = capturedContentType,
+            seasonNumber = activeSeasonNumber,
+            episodeNumber = activeEpisodeNumber,
+            episodeTitle = activeEpisodeTitle,
+            playbackKey = activePlaybackKey,
         )
     )
 }
@@ -206,30 +242,44 @@ private fun List<SubtitleSyncCue>.toMobileAiCues(): List<AiSourceCue> =
         .toList()
 
 internal fun PlayerScreenRuntime.startAiSubtitleTranslation(plan: AiTranslationPlan) {
-    AiSubtitleSession.stop()
+    AiSubtitleSession.stop(clearTempFiles = false)
     val settings = AiSubtitlePreferencesRepository.current()
-    val apiKey = AiSubtitlePreferencesRepository.getApiKey(settings.provider)
-    if (apiKey.isNullOrBlank()) return
+    val apiKey = AiSubtitlePreferencesRepository.getApiKey(plan.provider)
+    if (apiKey.isNullOrBlank()) {
+        AiSubtitleSession.update {
+            AiSubtitleStatus(
+                sourceIdentity = plan.sourceIdentity,
+                translated = 0,
+                total = plan.totalCues,
+                running = false,
+                error = "API key unavailable — re-enter it in AI Subtitle settings",
+            )
+        }
+        return
+    }
     val storage = AiSubtitlePreferencesRepository.platformStorage() ?: return
 
     val config = AiClientConfig(
         provider = plan.provider,
         apiKey = apiKey,
         modelId = plan.modelId,
-        baseUrl = AiSubtitlePreferencesRepository.baseUrlFor(settings),
+        baseUrl = if (plan.provider == AiProvider.CUSTOM) settings.customBaseUrl else plan.provider.defaultBaseUrl,
     )
     val sessionId = AiSubtitleSession.nextSessionId()
     val syntheticKey = "ai-subtitle-$sessionId"
     AiSubtitleSession.activeSyntheticSelectionKey = syntheticKey
-    val titleHint = listOfNotNull(title.takeIf { it.isNotBlank() }, activeEpisodeTitle?.takeIf { it.isNotBlank() })
+    val titleHint = listOfNotNull(title.takeIf { it.isNotBlank() }, plan.episodeTitle?.takeIf { it.isNotBlank() })
         .joinToString(" – ")
 
     AiSubtitleSession.job = scope.launch {
-        val translated = AiSubtitleCache.load(plan.cacheKey)
+        withContext(Dispatchers.Default) { storage.clearTempSubtitleFiles() }
+        val translated = withContext(Dispatchers.Default) { AiSubtitleCache.load(plan.cacheKey) }
         var cues = plan.cues
         var version = 0
         var published = false
         var dirty = false
+        var cloudUploadJob: Job? = null
+        var lastUploadedCount = 0
 
         fun publishStatus(running: Boolean, error: String? = null) {
             val total = if (plan.isLiveEmbedded) plan.totalCues.coerceAtLeast(cues.size) else cues.size
@@ -238,11 +288,25 @@ internal fun PlayerScreenRuntime.startAiSubtitleTranslation(plan: AiTranslationP
             }
         }
 
-        fun publish() {
+        fun stillSelected(): Boolean =
+            activePlaybackKey == plan.playbackKey &&
+                AiSubtitleSession.activeSyntheticSelectionKey == syntheticKey &&
+                (!published || selectedAddonSubtitleId == syntheticKey)
+
+        suspend fun publish() {
             if (translated.isEmpty()) return
-            val srt = AiBatchPlanner.buildSrt(cues, translated) { AiRtlFormatter.format(it, plan.target.code) }
-            if (srt.isBlank()) return
-            val fileUri = storage.writeTempSubtitleFile("ai_${sessionId}_${++version}.srt", srt) ?: return
+            val snapshotCues = cues
+            val snapshotTranslated = translated.toMap()
+            val fileName = "ai_${sessionId}_${++version}.srt"
+            val fileUri = withContext(Dispatchers.Default) {
+                val srt = AiBatchPlanner.buildSrt(snapshotCues, snapshotTranslated) {
+                    AiRtlFormatter.format(it, plan.target.code)
+                }
+                if (srt.isBlank()) return@withContext null
+                storage.writeTempSubtitleFile(fileName, srt)
+            } ?: return
+            if (!stillSelected()) return
+            AiSubtitleSession.setActiveTempFileName(fileName)
             isUserExplicitSubtitleSelection = true
             selectedAddonSubtitleId = syntheticKey
             selectedSubtitleIndex = -1
@@ -253,23 +317,18 @@ internal fun PlayerScreenRuntime.startAiSubtitleTranslation(plan: AiTranslationP
             dirty = false
         }
 
-        fun stillSelected(): Boolean =
-            AiSubtitleSession.activeSyntheticSelectionKey == syntheticKey &&
-                (!published || selectedAddonSubtitleId == syntheticKey)
-
         fun triggerCloudUpload() {
             val snapshotCues = cues
             val snapshotTranslated = translated.toMap()
             if (snapshotTranslated.isEmpty()) return
             val total = if (plan.isLiveEmbedded) plan.totalCues.coerceAtLeast(snapshotCues.size) else snapshotCues.size
-            val resolvedMediaId = videoId?.takeIf { it.isNotBlank() } ?: parentMetaId
-            val resolvedType = contentType?.takeIf { it.isNotBlank() } ?: parentMetaType
-            scope.launch {
+            cloudUploadJob?.cancel()
+            cloudUploadJob = scope.launch {
                 AiSubtitleCloudUploader.uploadIfEnabled(
-                    mediaId = resolvedMediaId,
-                    contentType = resolvedType,
-                    season = seasonNumber,
-                    episode = episodeNumber,
+                    mediaId = plan.mediaId,
+                    contentType = plan.contentType,
+                    season = plan.seasonNumber,
+                    episode = plan.episodeNumber,
                     targetLanguage = plan.target,
                     sourceKey = plan.cacheKey,
                     modelId = plan.modelId,
@@ -281,66 +340,78 @@ internal fun PlayerScreenRuntime.startAiSubtitleTranslation(plan: AiTranslationP
             }
         }
 
-        publishStatus(running = true)
-        if (translated.isNotEmpty()) publish()
-
-        var lastUploadedCount = 0
-        var consecutiveErrors = 0
-        while (isActive && stillSelected()) {
-            if (plan.isLiveEmbedded) {
-                val fresh = loadEmbeddedMobileCues((plan.source as AiSubtitleSource.BuiltIn).track)
-                if (fresh.size > cues.size) cues = (cues + fresh).distinctBy { it.key }.sortedBy { it.startMs }
-            }
-            val positionMs = playbackSnapshot.positionMs.coerceAtLeast(0L)
-            val isDone: (Int) -> Boolean = { translated[cues[it].key] != null }
-            val batches = AiBatchPlanner.plan(cues, isDone, positionMs, plan.mode)
-            val nextBatch = batches.firstOrNull()
-            val shouldWait = nextBatch == null || (
-                plan.mode == AiTranslationMode.WINDOWED &&
-                    cues[nextBatch.indices.first()].startMs > positionMs + WINDOW_PREFETCH_MS
-                )
-            if (shouldWait) {
-                if (dirty) publish()
-                if (translated.size > lastUploadedCount) {
-                    lastUploadedCount = translated.size
-                    triggerCloudUpload()
-                }
-                if (!plan.isLiveEmbedded && plan.mode == AiTranslationMode.FULL && nextBatch == null) {
-                    publishStatus(running = false)
-                    break
-                }
-                publishStatus(running = false)
-                delay(IDLE_POLL_MS)
-                continue
-            }
+        try {
             publishStatus(running = true)
-            try {
-                val lines = nextBatch!!.indices.map { cues[it].text }
-                val context = nextBatch.contextIndices.map { cues[it].text }
-                val result = mobileAiClient.translate(
-                    config,
-                    AiTranslationRequest(lines, context, plan.target, plan.source.languageHint, titleHint)
-                )
-                nextBatch.indices.forEachIndexed { i, cueIndex ->
-                    val text = result.getOrNull(i)?.trim().orEmpty()
-                    translated[cues[cueIndex].key] = text.ifBlank { cues[cueIndex].text }
+            if (translated.isNotEmpty()) publish()
+
+            var consecutiveErrors = 0
+            while (isActive && stillSelected()) {
+                if (plan.isLiveEmbedded) {
+                    val fresh = loadEmbeddedMobileCues((plan.source as AiSubtitleSource.BuiltIn).track)
+                    val existingKeys = cues.mapTo(HashSet(cues.size)) { it.key }
+                    if (fresh.any { it.key !in existingKeys }) {
+                        cues = (cues + fresh).distinctBy { it.key }.sortedBy { it.startMs }
+                    }
                 }
-                consecutiveErrors = 0
-                AiSubtitleCache.save(plan.cacheKey, plan.target.code, plan.modelId, translated)
-                if (!stillSelected()) break
-                dirty = true
-                publish()
+                val positionMs = playbackSnapshot.positionMs.coerceAtLeast(0L)
+                val isDone: (Int) -> Boolean = { translated[cues[it].key] != null }
+                val batches = AiBatchPlanner.plan(cues, isDone, positionMs, plan.mode)
+                val nextBatch = batches.firstOrNull()
+                val shouldWait = nextBatch == null || (
+                    plan.mode == AiTranslationMode.WINDOWED &&
+                        cues[nextBatch.indices.first()].startMs > positionMs + WINDOW_PREFETCH_MS
+                    )
+                if (shouldWait) {
+                    if (dirty) publish()
+                    if (translated.size > lastUploadedCount) {
+                        lastUploadedCount = translated.size
+                        triggerCloudUpload()
+                    }
+                    if (!plan.isLiveEmbedded && plan.mode == AiTranslationMode.FULL && nextBatch == null) {
+                        publishStatus(running = false)
+                        break
+                    }
+                    publishStatus(running = false)
+                    delay(IDLE_POLL_MS)
+                    continue
+                }
                 publishStatus(running = true)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                consecutiveErrors++
-                publishStatus(running = consecutiveErrors < MAX_CONSECUTIVE_ERRORS, error = e.message)
-                if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) break
-                delay(ERROR_BACKOFF_MS * consecutiveErrors)
+                try {
+                    val lines = nextBatch!!.indices.map { cues[it].text }
+                    val context = nextBatch.contextIndices.map { cues[it].text }
+                    val result = mobileAiClient.translate(
+                        config,
+                        AiTranslationRequest(lines, context, plan.target, plan.source.languageHint, titleHint)
+                    )
+                    nextBatch.indices.forEachIndexed { i, cueIndex ->
+                        val text = result.getOrNull(i)?.trim().orEmpty()
+                        translated[cues[cueIndex].key] = text.ifBlank { cues[cueIndex].text }
+                    }
+                    consecutiveErrors = 0
+                    val cacheSnapshot = translated.toMap()
+                    withContext(Dispatchers.Default) {
+                        AiSubtitleCache.save(plan.cacheKey, plan.target.code, plan.modelId, cacheSnapshot)
+                    }
+                    if (!stillSelected()) break
+                    dirty = true
+                    publish()
+                    publishStatus(running = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    consecutiveErrors++
+                    publishStatus(running = consecutiveErrors < MAX_CONSECUTIVE_ERRORS, error = e.message)
+                    if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) break
+                    delay(ERROR_BACKOFF_MS * consecutiveErrors)
+                }
+            }
+            if (dirty && stillSelected()) publish()
+        } finally {
+            if (translated.size > lastUploadedCount) {
+                lastUploadedCount = translated.size
+                triggerCloudUpload()
             }
         }
-        if (dirty && stillSelected()) publish()
     }
 }
 

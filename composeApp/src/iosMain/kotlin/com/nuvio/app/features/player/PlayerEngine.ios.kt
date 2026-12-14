@@ -41,6 +41,7 @@ import nuvio.composeapp.generated.resources.action_play
 import nuvio.composeapp.generated.resources.player_error_mpv_unavailable
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
+import platform.Foundation.NSURL
 
 private const val TAG = "NuvioiOSPlayer"
 
@@ -249,8 +250,13 @@ actual fun PlatformPlayerSurface(
             }
 
             override fun setSubtitleUri(url: String) {
-                Logger.d(TAG) { "setSubtitleUri: $url" }
-                bridge.setSubtitleUrl(url)
+                val resolved = if (url.startsWith("file:", ignoreCase = true)) {
+                    NSURL.URLWithString(url)?.path ?: url.removePrefix("file://")
+                } else {
+                    url
+                }
+                Logger.d(TAG) { "setSubtitleUri: $resolved" }
+                bridge.setSubtitleUrl(resolved)
             }
 
             override fun clearExternalSubtitle() {

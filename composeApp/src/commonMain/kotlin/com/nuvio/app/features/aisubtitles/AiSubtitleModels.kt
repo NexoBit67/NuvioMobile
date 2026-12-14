@@ -86,7 +86,7 @@ object AiSubtitleModels {
     private val nonTextRe = Regex("(embed|imagen|veo|tts|whisper|dall-e|image|audio|realtime|moderation|transcribe|sora|aqa|bison|learnlm|robotics|computer-use|decision|search-preview|davinci|babbage|curie|ada)", RegexOption.IGNORE_CASE)
     private val datedSnapshotRe = Regex("-\\d{4}-\\d{2}-\\d{2}$|-\\d{8}$|-\\d{3}$")
     private val versionRankRe = Regex("(?:gemini|gpt|claude-[a-z]+)[-_]?(\\d+)(?:[._-](\\d+))?", RegexOption.IGNORE_CASE)
-    private val openAiChatRe = Regex("^(gpt-|o[134]-|chatgpt-)", RegexOption.IGNORE_CASE)
+    private val openAiChatRe = Regex("^(gpt-|o[1345](?:$|[-._])|chatgpt-)", RegexOption.IGNORE_CASE)
     private val lenientJson = Json { ignoreUnknownKeys = true; isLenient = true }
 
     private fun versionRank(id: String): Long {
@@ -149,9 +149,11 @@ object AiSubtitleModels {
                     if (provider == AiProvider.OPENAI && (!openAiChatRe.containsMatchIn(id) || datedSnapshotRe.containsMatchIn(id))) continue
                     val known = findPreset(provider, id)
                     val pricing = obj["pricing"] as? JsonObject
-                    val inPrice = pricing?.get("prompt")?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()?.times(1_000_000.0)
+                    val inPrice = pricing?.get("prompt")?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
+                        ?.takeIf { it >= 0.0 }?.times(1_000_000.0)
                         ?: known?.inputPerMillion ?: 0.50
-                    val outPrice = pricing?.get("completion")?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()?.times(1_000_000.0)
+                    val outPrice = pricing?.get("completion")?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
+                        ?.takeIf { it >= 0.0 }?.times(1_000_000.0)
                         ?: known?.outputPerMillion ?: 2.0
                     val label = obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                         ?: known?.label ?: id
@@ -179,9 +181,11 @@ object AiSubtitleModels {
         presets.firstOrNull { it.provider == provider && it.id == modelId }
 
     var customPriceResolver: ((AiProvider, String) -> Pair<Double, Double>?)? = null
+    var livePriceResolver: ((AiProvider, String) -> Pair<Double, Double>?)? = null
 
     fun pricingFor(provider: AiProvider, modelId: String): Pair<Double, Double> {
         customPriceResolver?.invoke(provider, modelId)?.let { return it }
+        livePriceResolver?.invoke(provider, modelId)?.let { return it }
         val preset = findPreset(provider, modelId)
         return if (preset != null) preset.inputPerMillion to preset.outputPerMillion else 0.50 to 2.0
     }
@@ -212,7 +216,39 @@ object AiSubtitleModels {
 
     const val AUTO_LANGUAGE = "auto"
 
-    private val legacyCodes = mapOf("iw" to "he", "heb" to "he", "eng" to "en", "ara" to "ar", "rus" to "ru")
+    private val legacyCodes = mapOf(
+        "iw" to "he",
+        "heb" to "he",
+        "eng" to "en",
+        "ara" to "ar",
+        "rus" to "ru",
+        "spa" to "es",
+        "fra" to "fr",
+        "fre" to "fr",
+        "deu" to "de",
+        "ger" to "de",
+        "ita" to "it",
+        "por" to "pt",
+        "tur" to "tr",
+        "pol" to "pl",
+        "nld" to "nl",
+        "dut" to "nl",
+        "ukr" to "uk",
+        "ron" to "ro",
+        "rum" to "ro",
+        "hun" to "hu",
+        "ell" to "el",
+        "gre" to "el",
+        "fas" to "fa",
+        "per" to "fa",
+        "urd" to "ur",
+        "yid" to "yi",
+        "hin" to "hi",
+        "jpn" to "ja",
+        "kor" to "ko",
+        "zho" to "zh",
+        "chi" to "zh",
+    )
 
     fun normalizeLanguageCode(code: String?): String? {
         val raw = code?.trim()?.lowercase()?.substringBefore('-')?.substringBefore('_')

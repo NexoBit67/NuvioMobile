@@ -892,11 +892,17 @@ final class MPVPlayerViewController: UIViewController {
     }
 
     func addSubtitleUrl(_ url: String) {
+        let resolved: String
+        if url.lowercased().hasPrefix("file:"), let fileUrl = URL(string: url), fileUrl.isFileURL {
+            resolved = fileUrl.path
+        } else {
+            resolved = url
+        }
         guard mpv != nil, isFileLoaded else {
-            pendingSubtitleUrl = url
+            pendingSubtitleUrl = resolved
             return
         }
-        command("sub-add", args: [url, "select"])
+        command("sub-add", args: [resolved, "select"])
     }
 
     /// Loads the local file at `path` in place of the external track loaded from `replacedUrl`,

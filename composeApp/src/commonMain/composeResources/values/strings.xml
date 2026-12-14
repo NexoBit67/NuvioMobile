@@ -2716,10 +2716,24 @@
     <string name="ai_sub_favorite_model_title">Favorite this model (★)</string>
     <string name="ai_sub_favorite_model_desc">Pin the selected model to Favorites so it always stays available even when newer models arrive</string>
     <string name="ai_sub_favorite_badge">Favorite</string>
-    <string name="ai_sub_refresh_models_title">Refresh 4 newest models (Live)</string>
-    <string name="ai_sub_refresh_models_desc">Fetch the 4 newest models directly from your AI provider</string>
+    <string name="ai_sub_refresh_models_title">Refresh newest models (Live)</string>
+    <string name="ai_sub_refresh_models_desc">Fetch the latest models directly from your AI provider</string>
     <string name="ai_sub_refreshing_models">Loading…</string>
-    <string name="ai_sub_models_live_badge">Live (4 newest)</string>
+    <string name="ai_sub_models_live_badge">Live (%1$d)</string>
     <string name="ai_sub_refresh_models_success_prefix">Loaded newest models:</string>
     <string name="ai_sub_refresh_models_failed_prefix">Could not load models:</string>
+    <string name="ai_sub_restore">Restore</string>
+    <string name="ai_sub_vault_pin_label">Vault PIN / Passphrase</string>
+    <string name="ai_sub_price_invalid">Enter valid non-negative numbers</string>
+    <string name="jev_for_you_title">For You (AI)</string>
+    <string name="jev_enable_title">AI For You Picks (TypeSafe Jev)</string>
+    <string name="jev_enable_desc">Automatically rank movies &amp; shows inside every Collection folder for your taste.</string>
+    <string name="jev_apikey_title">TypeSafe Jev API Key</string>
+    <string name="jev_apikey_not_set">Not set — saved locally &amp; synced encrypted via AI Vault</string>
+    <string name="jev_apikey_dialog_message">Saved locally and synced encrypted via your AI Vault.</string>
+    <string name="jev_apikey_placeholder">TypeSafe Jev API Key (ts_…)</string>
+    <string name="jev_test_title">Test TypeSafe Jev Connection</string>
+    <string name="jev_test_desc">Verify your TypeSafe Jev API key (~150-300ms)</string>
+    <string name="jev_test_success">Jev OK (%1$dms)</string>
+    <string name="jev_test_failed_prefix">Jev failed:</string>
 </resources>

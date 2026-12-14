@@ -49,8 +49,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuvio.app.core.ui.nuvio
 import com.nuvio.app.core.ui.withDuplicateSafeLazyKeys
+import com.nuvio.app.features.aisubtitles.AiSubtitlePreferencesRepository
 import nuvio.composeapp.generated.resources.Res
 import nuvio.composeapp.generated.resources.addon_title
 import nuvio.composeapp.generated.resources.compose_player_built_in
@@ -90,6 +92,11 @@ fun SubtitleModal(
     supportsAssStyleCustomization: Boolean = false,
     onAiTranslateRequested: ((AiSubtitleSource, Boolean) -> Unit)? = null,
 ) {
+    val aiSubtitleSettings by remember {
+        AiSubtitlePreferencesRepository.ensureLoaded()
+        AiSubtitlePreferencesRepository.settings
+    }.collectAsStateWithLifecycle()
+    val isAiSubtitleActive = selectedAddonSubtitleId?.startsWith("ai-subtitle-") == true
     val effectiveSelectedAddonSubtitle = selectedAddonSubtitle
         ?: addonSubtitles.findSelectedAddon(selectedAddonSubtitleId)
     val playbackLanguageKey = selectedSubtitleLanguageKey(
@@ -138,8 +145,10 @@ fun SubtitleModal(
     val selectedOptionId = pendingOptionId ?: playbackOptionId
     val languageListState = rememberLazyListState()
     val optionsListState = rememberLazyListState()
-    val styleVisible = activeLanguageKey != SubtitleOffLanguageKey &&
-        selectedOptionId != null && options.any { it.id == selectedOptionId }
+    val styleVisible = isAiSubtitleActive || (
+        activeLanguageKey != SubtitleOffLanguageKey &&
+            selectedOptionId != null && options.any { it.id == selectedOptionId }
+        )
 
     LaunchedEffect(visible) {
         if (!visible) return@LaunchedEffect
@@ -283,14 +292,17 @@ fun SubtitleModal(
                                                 }
                                             },
                                             onLongClick = if (onAiTranslateRequested != null &&
-                                                com.nuvio.app.features.aisubtitles.AiSubtitlePreferencesRepository.current().enabled
+                                                aiSubtitleSettings.enabled
                                             ) {
                                                 {
                                                     val source = when (option) {
                                                         is SubtitleSelectionOption.BuiltIn -> AiSubtitleSource.BuiltIn(option.track)
                                                         is SubtitleSelectionOption.Addon -> AiSubtitleSource.Addon(option.subtitle)
                                                     }
-                                                    onAiTranslateRequested(source, option.id == selectedOptionId)
+                                                    onAiTranslateRequested(
+                                                        source,
+                                                        option.id == selectedOptionId || isAiSubtitleActive,
+                                                    )
                                                 }
                                             } else null,
                                         )

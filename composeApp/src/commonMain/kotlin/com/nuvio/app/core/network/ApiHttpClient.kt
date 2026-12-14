@@ -7,6 +7,8 @@ import io.ktor.utils.io.readAvailable
 
 internal expect fun createApiHttpClient(): HttpClient
 
+internal expect fun createAiHttpClient(): HttpClient
+
 internal const val API_RESPONSE_MAX_BYTES = 16 * 1024 * 1024
 
 internal suspend fun readBoundedResponseBody(

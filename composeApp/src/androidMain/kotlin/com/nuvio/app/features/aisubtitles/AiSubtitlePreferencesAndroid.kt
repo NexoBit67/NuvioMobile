@@ -1,27 +1,38 @@
 package com.nuvio.app.features.aisubtitles
 
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import java.io.File
 import java.security.KeyStore
+import java.security.NoSuchAlgorithmException
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
+import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+
+private val androidSecureRandom = SecureRandom()
+
+internal actual fun platformSecureRandomBytes(size: Int): ByteArray {
+    require(size >= 0) { "Random byte length must be non-negative" }
+    return ByteArray(size).also(androidSecureRandom::nextBytes)
+}
 
 /**
  * Android device-local storage for AI subtitle settings, encrypted API keys (Android Keystore
@@ -71,7 +82,10 @@ internal object AiSubtitlePreferencesAndroid {
                     }
                     edit.apply()
                 }
-                override fun hasSecret(key: String): Boolean = prefs.contains(key)
+                override fun hasSecret(key: String): Boolean {
+                    val enc = prefs.getString(key, null) ?: return false
+                    return !AndroidKeystoreCrypto.decrypt(enc).isNullOrBlank()
+                }
 
                 override fun readCacheFile(name: String): String? {
                     val file = File(cacheDir, name)
@@ -107,19 +121,28 @@ internal object AiSubtitlePreferencesAndroid {
                         liveDir.mkdirs()
                         val file = File(liveDir, name)
                         file.writeText(srtContent, Charsets.UTF_8)
-                        "file://${file.absolutePath}"
+                        clearTempSubtitleFiles(keepFileName = name)
+                        file.toURI().toString()
                     }.getOrNull()
 
-                override fun encryptVaultEnvelope(plaintext: String, passphrase: String): String {
-                    val rng = SecureRandom()
-                    val salt = ByteArray(16).also(rng::nextBytes)
-                    val iv = ByteArray(12).also(rng::nextBytes)
-                    val spec = PBEKeySpec(passphrase.toCharArray(), salt, AiSubtitleEncryptedVault.DEFAULT_ITERATIONS, 256)
-                    val key = try {
-                        SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
-                    } finally {
-                        spec.clearPassword()
+                override fun clearTempSubtitleFiles(keepFileName: String?) {
+                    runCatching {
+                        liveDir.listFiles { f ->
+                            f.name.startsWith("ai_") && f.name.endsWith(".srt") && f.name != keepFileName
+                        }.orEmpty().forEach { it.delete() }
                     }
+                }
+
+                override fun secureRandomBytes(size: Int): ByteArray = platformSecureRandomBytes(size)
+
+                override fun encryptVaultEnvelope(plaintext: String, passphrase: String): String {
+                    val salt = secureRandomBytes(16)
+                    val iv = secureRandomBytes(12)
+                    val key = derivePbkdf2HmacSha256(
+                        passphrase = passphrase,
+                        salt = salt,
+                        iterations = AiSubtitleEncryptedVault.DEFAULT_ITERATIONS,
+                    )
                     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                     cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
                     val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
@@ -138,17 +161,19 @@ internal object AiSubtitlePreferencesAndroid {
                         .parseToJsonElement(envelopeJson).jsonObject
                     val version = env["v"]?.jsonPrimitive?.intOrNull ?: error("Unsupported vault format")
                     require(version == AiSubtitleEncryptedVault.VAULT_VERSION) { "Unsupported vault version: $version" }
+                    val alg = env["alg"]?.jsonPrimitive?.contentOrNull?.trim()
+                    if (!alg.isNullOrEmpty()) {
+                        require(alg == AiSubtitleEncryptedVault.VAULT_ALG) { "Unsupported vault algorithm: $alg" }
+                    }
                     val iter = (env["iter"]?.jsonPrimitive?.intOrNull ?: AiSubtitleEncryptedVault.DEFAULT_ITERATIONS)
                         .coerceIn(10_000, 600_000)
-                    val salt = Base64.decode(env["salt"]?.jsonPrimitive?.contentOrNull ?: error("Missing salt"), Base64.DEFAULT)
-                    val iv = Base64.decode(env["iv"]?.jsonPrimitive?.contentOrNull ?: error("Missing iv"), Base64.DEFAULT)
-                    val ct = Base64.decode(env["ct"]?.jsonPrimitive?.contentOrNull ?: error("Missing ct"), Base64.DEFAULT)
-                    val spec = PBEKeySpec(passphrase.toCharArray(), salt, iter, 256)
-                    val key = try {
-                        SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
-                    } finally {
-                        spec.clearPassword()
-                    }
+                    val salt = decodeAndroidBase64Field(env, "salt")
+                    val iv = decodeAndroidBase64Field(env, "iv")
+                    val ct = decodeAndroidBase64Field(env, "ct")
+                    require(salt.isNotEmpty()) { "Invalid salt" }
+                    require(iv.size == 12) { "Invalid IV length: ${iv.size}" }
+                    require(ct.size >= 16) { "Invalid ciphertext" }
+                    val key = derivePbkdf2HmacSha256(passphrase = passphrase, salt = salt, iterations = iter)
                     return try {
                         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
@@ -159,6 +184,63 @@ internal object AiSubtitlePreferencesAndroid {
                 }
             }
         )
+    }
+
+    private fun decodeAndroidBase64Field(env: JsonObject, field: String): ByteArray {
+        val raw = env[field]?.jsonPrimitive?.contentOrNull
+            ?.replace(Regex("\\s+"), "")
+            ?.takeIf { it.isNotEmpty() }
+            ?: error("Missing $field")
+        return try {
+            Base64.decode(raw, Base64.DEFAULT)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("Invalid base64 encoding for $field", e)
+        }
+    }
+
+    private fun derivePbkdf2HmacSha256(passphrase: String, salt: ByteArray, iterations: Int): ByteArray {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, 256)
+            try {
+                return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+            } catch (_: NoSuchAlgorithmException) {
+                // Fall back to Mac-based PBKDF2-HMAC-SHA256 on older Android providers.
+            } finally {
+                spec.clearPassword()
+            }
+        }
+        return pbkdf2HmacSha256WithMac(passphrase.toByteArray(Charsets.UTF_8), salt, iterations, 32)
+    }
+
+    private fun pbkdf2HmacSha256WithMac(
+        password: ByteArray,
+        salt: ByteArray,
+        iterations: Int,
+        dkLen: Int,
+    ): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(password, "HmacSHA256"))
+        val hLen = 32
+        val blocks = (dkLen + hLen - 1) / hLen
+        val out = ByteArray(blocks * hLen)
+        val saltBlock = ByteArray(salt.size + 4)
+        salt.copyInto(saltBlock)
+        for (b in 1..blocks) {
+            saltBlock[salt.size] = (b ushr 24).toByte()
+            saltBlock[salt.size + 1] = (b ushr 16).toByte()
+            saltBlock[salt.size + 2] = (b ushr 8).toByte()
+            saltBlock[salt.size + 3] = b.toByte()
+            var u = mac.doFinal(saltBlock)
+            val t = u.copyOf()
+            for (i in 1 until iterations) {
+                u = mac.doFinal(u)
+                for (j in 0 until hLen) {
+                    t[j] = (t[j].toInt() xor u[j].toInt()).toByte()
+                }
+            }
+            t.copyInto(out, (b - 1) * hLen)
+        }
+        return out.copyOf(dkLen)
     }
 
     private fun trimCache(dir: File) {
@@ -178,6 +260,7 @@ private object AndroidKeystoreCrypto {
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
     private const val IV_SIZE = 12
 
+    @Synchronized
     private fun getOrCreateKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
@@ -204,6 +287,7 @@ private object AndroidKeystoreCrypto {
 
     fun decrypt(encoded: String): String? = runCatching {
         val bytes = Base64.decode(encoded, Base64.NO_WRAP)
+        if (bytes.size <= IV_SIZE) return@runCatching null
         val iv = bytes.copyOfRange(0, IV_SIZE)
         val payload = bytes.copyOfRange(IV_SIZE, bytes.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)

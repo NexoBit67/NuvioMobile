@@ -13,3 +13,13 @@ internal actual fun createApiHttpClient(): HttpClient = HttpClient(Darwin) {
         socketTimeoutMillis = 30_000
     }
 }
+
+internal actual fun createAiHttpClient(): HttpClient = HttpClient(Darwin) {
+    followRedirects = true
+    expectSuccess = false
+    install(HttpTimeout) {
+        requestTimeoutMillis = 120_000
+        connectTimeoutMillis = 20_000
+        socketTimeoutMillis = 120_000
+    }
+}

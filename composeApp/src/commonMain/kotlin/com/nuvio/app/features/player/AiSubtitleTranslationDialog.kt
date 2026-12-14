@@ -153,8 +153,8 @@ private fun SummaryRow(label: String, value: String, highlight: Boolean = false)
 internal fun AiSubtitleStatusPill(modifier: Modifier = Modifier) {
     val status by AiSubtitleSession.status.collectAsStateWithLifecycle()
     val s = status ?: return
-    var visible by remember(s.running, s.error) { mutableStateOf(true) }
-    LaunchedEffect(s.running, s.error) {
+    var visible by remember(s.sourceIdentity, s.running, s.error, s.translated) { mutableStateOf(true) }
+    LaunchedEffect(s.sourceIdentity, s.running, s.error, s.translated) {
         if (!s.running) { delay(5_000); visible = false }
     }
     if (!visible) return

@@ -12,11 +12,16 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -28,6 +33,7 @@ internal object JevRecommendationService {
     private const val MODEL = "jev-latest"
     private const val MAX_CANDIDATES = 45
     private const val TOP_RESULTS = 20
+    private const val MAX_CACHE_ENTRIES = 24
 
     private val SCORE_CRITERIA = listOf(
         "Poor fit — mismatches this viewer's taste, tone, or quality bar",
@@ -39,10 +45,13 @@ internal object JevRecommendationService {
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val httpClient: HttpClient by lazy { createApiHttpClient() }
-    private val cache = mutableMapOf<String, List<MetaPreview>>()
+    private val cacheLock = SynchronizedObject()
+    private val cache = LinkedHashMap<String, List<MetaPreview>>()
 
     fun clearCache() {
-        cache.clear()
+        synchronized(cacheLock) {
+            cache.clear()
+        }
     }
 
     fun isConfigured(): Boolean {
@@ -50,8 +59,11 @@ internal object JevRecommendationService {
         return settings.jevRecommendationsEnabled && settings.hasJevKey
     }
 
-    private fun normalizeTitleKey(raw: String?): String =
-        raw.orEmpty().trim().lowercase().replace(Regex("[^a-z0-9\\u0590-\\u05ff]+"), "")
+    private fun normalizeTitleKey(raw: String?): String = buildString {
+        for (ch in raw.orEmpty().trim().lowercase()) {
+            if (ch.isLetterOrDigit()) append(ch)
+        }
+    }
 
     private suspend fun postSystemOne(apiKey: String, payloadJson: String): String {
         val response = httpClient.post(ENDPOINT) {
@@ -63,15 +75,18 @@ internal object JevRecommendationService {
         if (!response.status.isSuccess()) {
             val msg = runCatching {
                 val obj = json.parseToJsonElement(body).jsonObject
-                (obj["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content)
-                    ?: obj["message"]?.jsonPrimitive?.content
+                when (val err = obj["error"]) {
+                    is JsonObject -> err["message"]?.jsonPrimitive?.contentOrNull
+                    is JsonPrimitive -> err.contentOrNull
+                    else -> null
+                } ?: obj["message"]?.jsonPrimitive?.contentOrNull
             }.getOrNull()
             error(msg ?: "HTTP ${response.status.value}")
         }
         return body
     }
 
-    suspend fun testConnection(apiKey: String): Result<Pair<Long, Int>> = runCatching {
+    suspend fun testConnection(apiKey: String): Result<Pair<Long, Int>> = try {
         val clean = apiKey.trim()
         require(clean.isNotEmpty()) { "TypeSafe Jev API key is empty" }
         val mark = TimeSource.Monotonic.markNow()
@@ -97,7 +112,11 @@ internal object JevRecommendationService {
         val score = root["answers"]?.jsonObject?.get("fit")?.jsonObject?.get("score")?.jsonPrimitive?.doubleOrNull
             ?: error("Unexpected Jev response")
         val pct = ((score / (SCORE_CRITERIA.size - 1)).coerceIn(0.0, 1.0) * 100.0).toInt()
-        mark.elapsedNow().inWholeMilliseconds to pct
+        Result.success(mark.elapsedNow().inWholeMilliseconds to pct)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
     }
 
     suspend fun rankFolderItems(
@@ -151,7 +170,9 @@ internal object JevRecommendationService {
         val fingerprint = "${watchedTitles.take(10).joinToString("|")}|${libraryTitles.take(8).joinToString("|")}"
         val candSig = filtered.take(12).joinToString(",") { it.id }
         val cacheKey = "$folderId::$fingerprint::$candSig"
-        cache[cacheKey]?.let { return it }
+        synchronized(cacheLock) {
+            cache.remove(cacheKey)?.also { cache[cacheKey] = it }
+        }?.let { return it }
 
         val payload = buildJsonObject {
             put("model", MODEL)
@@ -187,8 +208,13 @@ internal object JevRecommendationService {
             })
         }
 
-        val responseBody = runCatching { postSystemOne(apiKey, payload.toString()) }.getOrNull()
-            ?: return emptyList()
+        val responseBody = try {
+            postSystemOne(apiKey, payload.toString())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } ?: return emptyList()
         val answers = runCatching {
             json.parseToJsonElement(responseBody).jsonObject["answers"]?.jsonObject
         }.getOrNull() ?: return emptyList()
@@ -206,8 +232,14 @@ internal object JevRecommendationService {
         }.sortedByDescending { it.first }.take(TOP_RESULTS).map { it.second }
 
         if (ranked.isNotEmpty()) {
-            if (cache.size > 32) cache.clear()
-            cache[cacheKey] = ranked
+            synchronized(cacheLock) {
+                cache.remove(cacheKey)
+                cache[cacheKey] = ranked
+                while (cache.size > MAX_CACHE_ENTRIES) {
+                    val oldest = cache.keys.firstOrNull() ?: break
+                    cache.remove(oldest)
+                }
+            }
         }
         return ranked
     }
