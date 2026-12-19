@@ -1,10 +1,8 @@
 package com.nuvio.app.features.mdblist
 
 import co.touchlab.kermit.Logger
-import com.nuvio.app.features.addons.httpGetText
 import com.nuvio.app.features.tmdb.TmdbService
-import com.nuvio.app.features.tmdb.TmdbSettingsRepository
-import com.nuvio.app.features.tmdb.buildTmdbUrl
+import com.nuvio.app.features.tmdb.fetchTmdbText
 import com.nuvio.app.features.tracking.TrackingMediaKind
 import com.nuvio.app.features.tracking.TrackingMediaReference
 import com.nuvio.app.features.tracking.parseTrackingExternalIds
@@ -259,9 +257,8 @@ internal object TmdbMdbListEpisodes : MdbListTmdbEpisodes {
             }
 
     private suspend inline fun <reified T> fetch(endpoint: String, query: Map<String, String>): T? {
-        val apiKey = TmdbSettingsRepository.effectiveApiKey().takeIf(String::isNotBlank) ?: return null
         return try {
-            json.decodeFromString<T>(httpGetText(buildTmdbUrl(endpoint = endpoint, apiKey = apiKey, query = query)))
+            json.decodeFromString<T>(fetchTmdbText(endpoint, query))
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {

@@ -1,12 +1,11 @@
 package com.nuvio.app.features.collection
 
 import co.touchlab.kermit.Logger
-import com.nuvio.app.features.addons.httpGetText
 import com.nuvio.app.features.catalog.CatalogPage
 import com.nuvio.app.features.home.MetaPreview
 import com.nuvio.app.features.home.PosterShape
 import com.nuvio.app.features.tmdb.TmdbSettingsRepository
-import com.nuvio.app.features.tmdb.buildTmdbUrl
+import com.nuvio.app.features.tmdb.fetchTmdbText
 import com.nuvio.app.features.tmdb.normalizeTmdbLanguage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -34,31 +33,28 @@ object TmdbCollectionSourceResolver {
 
     suspend fun resolve(source: CollectionSource, page: Int = 1): CatalogPage = withContext(Dispatchers.Default) {
         val settings = TmdbSettingsRepository.snapshot()
-        val apiKey = TmdbSettingsRepository.effectiveApiKey()
         val language = normalizeTmdbLanguage(settings.language)
         val sourceType = source.tmdbType()
 
         when (sourceType) {
-            TmdbCollectionSourceType.LIST -> resolveList(source, apiKey, language, page)
-            TmdbCollectionSourceType.COLLECTION -> resolveCollection(source, apiKey, language)
+            TmdbCollectionSourceType.LIST -> resolveList(source, language, page)
+            TmdbCollectionSourceType.COLLECTION -> resolveCollection(source, language)
             TmdbCollectionSourceType.PERSON,
-            TmdbCollectionSourceType.DIRECTOR -> resolvePersonCredits(source, apiKey, language)
+            TmdbCollectionSourceType.DIRECTOR -> resolvePersonCredits(source, language)
             TmdbCollectionSourceType.COMPANY,
             TmdbCollectionSourceType.NETWORK,
-            TmdbCollectionSourceType.DISCOVER -> resolveDiscover(source, apiKey, language, page)
+            TmdbCollectionSourceType.DISCOVER -> resolveDiscover(source, language, page)
         }
     }
 
     suspend fun importMetadata(sourceType: TmdbCollectionSourceType, id: Int): TmdbSourceImportMetadata =
         withContext(Dispatchers.Default) {
             val settings = TmdbSettingsRepository.snapshot()
-            val apiKey = TmdbSettingsRepository.effectiveApiKey()
             val language = normalizeTmdbLanguage(settings.language)
             when (sourceType) {
                 TmdbCollectionSourceType.LIST -> {
                     val body = fetch<TmdbListResponse>(
                         endpoint = "list/$id",
-                        apiKey = apiKey,
                         query = mapOf("language" to language, "page" to "1"),
                     ) ?: error(getString(Res.string.collections_tmdb_list_not_found))
                     TmdbSourceImportMetadata(title = body.name?.takeIf { it.isNotBlank() })
@@ -67,7 +63,6 @@ object TmdbCollectionSourceResolver {
                 TmdbCollectionSourceType.COLLECTION -> {
                     val body = fetch<TmdbCollectionResponse>(
                         endpoint = "collection/$id",
-                        apiKey = apiKey,
                         query = mapOf("language" to language),
                     ) ?: error(getString(Res.string.collections_tmdb_collection_not_found))
                     TmdbSourceImportMetadata(
@@ -79,7 +74,6 @@ object TmdbCollectionSourceResolver {
                 TmdbCollectionSourceType.COMPANY -> {
                     val body = fetch<TmdbCompanyResponse>(
                         endpoint = "company/$id",
-                        apiKey = apiKey,
                     ) ?: error(getString(Res.string.collections_tmdb_company_not_found))
                     TmdbSourceImportMetadata(
                         title = body.name?.takeIf { it.isNotBlank() },
@@ -90,7 +84,6 @@ object TmdbCollectionSourceResolver {
                 TmdbCollectionSourceType.NETWORK -> {
                     val body = fetch<TmdbNetworkResponse>(
                         endpoint = "network/$id",
-                        apiKey = apiKey,
                     ) ?: error(getString(Res.string.collections_tmdb_network_not_found))
                     TmdbSourceImportMetadata(
                         title = body.name?.takeIf { it.isNotBlank() },
@@ -102,7 +95,6 @@ object TmdbCollectionSourceResolver {
                 TmdbCollectionSourceType.DIRECTOR -> {
                     val body = fetch<TmdbPersonResponse>(
                         endpoint = "person/$id",
-                        apiKey = apiKey,
                         query = mapOf("language" to language),
                     ) ?: error(getString(Res.string.collections_tmdb_person_not_found))
                     TmdbSourceImportMetadata(
@@ -118,10 +110,8 @@ object TmdbCollectionSourceResolver {
     suspend fun searchCompanies(query: String): List<TmdbCompanySearchResult> = withContext(Dispatchers.Default) {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return@withContext emptyList()
-        val apiKey = TmdbSettingsRepository.effectiveApiKey()
         fetch<TmdbCompanySearchResponse>(
             endpoint = "search/company",
-            apiKey = apiKey,
             query = mapOf("query" to trimmed),
         )?.results.orEmpty()
     }
@@ -130,11 +120,9 @@ object TmdbCollectionSourceResolver {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return@withContext emptyList()
         val settings = TmdbSettingsRepository.snapshot()
-        val apiKey = TmdbSettingsRepository.effectiveApiKey()
         val language = normalizeTmdbLanguage(settings.language)
         fetch<TmdbCollectionSearchResponse>(
             endpoint = "search/collection",
-            apiKey = apiKey,
             query = mapOf("query" to trimmed, "language" to language),
         )?.results.orEmpty()
     }
@@ -142,10 +130,8 @@ object TmdbCollectionSourceResolver {
     suspend fun searchKeywords(query: String): Map<Int, String> = withContext(Dispatchers.Default) {
         val trimmed = query.trim()
         if (trimmed.isBlank()) return@withContext emptyMap()
-        val apiKey = TmdbSettingsRepository.effectiveApiKey()
         fetch<TmdbKeywordSearchResponse>(
             endpoint = "search/keyword",
-            apiKey = apiKey,
             query = mapOf("query" to trimmed),
         )?.results.orEmpty()
             .mapNotNull { result ->
@@ -157,7 +143,6 @@ object TmdbCollectionSourceResolver {
 
     suspend fun genres(mediaType: TmdbCollectionMediaType): Map<Int, String> = withContext(Dispatchers.Default) {
         val settings = TmdbSettingsRepository.snapshot()
-        val apiKey = TmdbSettingsRepository.effectiveApiKey()
         val language = normalizeTmdbLanguage(settings.language)
         val endpoint = when (mediaType) {
             TmdbCollectionMediaType.MOVIE -> "genre/movie/list"
@@ -165,7 +150,6 @@ object TmdbCollectionSourceResolver {
         }
         fetch<TmdbGenreResponse>(
             endpoint = endpoint,
-            apiKey = apiKey,
             query = mapOf("language" to language),
         )?.genres.orEmpty().associate { it.id to it.name }
     }
@@ -201,14 +185,12 @@ object TmdbCollectionSourceResolver {
 
     private suspend fun resolveList(
         source: CollectionSource,
-        apiKey: String,
         language: String,
         page: Int,
     ): CatalogPage {
         val id = source.tmdbId ?: error(getString(Res.string.collections_tmdb_missing_list_id))
         val body = fetch<TmdbListResponse>(
             endpoint = "list/$id",
-            apiKey = apiKey,
             query = mapOf("language" to language, "page" to page.toString()),
         ) ?: error(getString(Res.string.collections_tmdb_list_not_found))
         val items = body.items.orEmpty()
@@ -224,13 +206,11 @@ object TmdbCollectionSourceResolver {
 
     private suspend fun resolveCollection(
         source: CollectionSource,
-        apiKey: String,
         language: String,
     ): CatalogPage {
         val id = source.tmdbId ?: error(getString(Res.string.collections_tmdb_missing_collection_id))
         val body = fetch<TmdbCollectionResponse>(
             endpoint = "collection/$id",
-            apiKey = apiKey,
             query = mapOf("language" to language),
         ) ?: error(getString(Res.string.collections_tmdb_collection_not_found))
         val items = body.parts.orEmpty()
@@ -242,14 +222,12 @@ object TmdbCollectionSourceResolver {
 
     private suspend fun resolvePersonCredits(
         source: CollectionSource,
-        apiKey: String,
         language: String,
     ): CatalogPage {
         val id = source.tmdbId ?: error(getString(Res.string.collections_tmdb_missing_person_id))
         val mediaType = source.tmdbMediaType()
         val body = fetch<TmdbPersonCreditsResponse>(
             endpoint = "person/$id/combined_credits",
-            apiKey = apiKey,
             query = mapOf("language" to language),
         ) ?: error(getString(Res.string.collections_tmdb_person_credits_not_found))
         val items = when (source.tmdbType()) {
@@ -265,7 +243,6 @@ object TmdbCollectionSourceResolver {
 
     private suspend fun resolveDiscover(
         source: CollectionSource,
-        apiKey: String,
         language: String,
         page: Int,
     ): CatalogPage {
@@ -290,7 +267,6 @@ object TmdbCollectionSourceResolver {
         }
         val body = fetch<TmdbDiscoverResponse>(
             endpoint = endpoint,
-            apiKey = apiKey,
             query = query,
         ) ?: error(getString(Res.string.collections_tmdb_discover_no_data))
         val items = body.results.orEmpty()
@@ -358,12 +334,10 @@ object TmdbCollectionSourceResolver {
 
     private suspend inline fun <reified T> fetch(
         endpoint: String,
-        apiKey: String,
         query: Map<String, String> = emptyMap(),
     ): T? {
-        val url = buildTmdbUrl(endpoint = endpoint, apiKey = apiKey, query = query)
         return runCatching {
-            json.decodeFromString<T>(httpGetText(url))
+            json.decodeFromString<T>(fetchTmdbText(endpoint, query))
         }.onFailure { error ->
             log.w(error) { "TMDB source request failed for $endpoint" }
         }.getOrNull()

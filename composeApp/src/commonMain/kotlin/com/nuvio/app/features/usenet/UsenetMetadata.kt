@@ -1,9 +1,7 @@
 package com.nuvio.app.features.usenet
 
-import com.nuvio.app.features.addons.httpGetText
 import com.nuvio.app.features.tmdb.TmdbService
-import com.nuvio.app.features.tmdb.TmdbSettingsRepository
-import com.nuvio.app.features.tmdb.buildTmdbUrl
+import com.nuvio.app.features.tmdb.fetchTmdbText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -157,8 +155,7 @@ internal object UsenetMetadata {
         }
 
     private suspend inline fun <reified T> fetch(endpoint: String, query: Map<String, String> = emptyMap()): T? = try {
-        val url = buildTmdbUrl(endpoint, TmdbSettingsRepository.effectiveApiKey(), query)
-        json.decodeFromString<T>(httpGetText(url))
+        json.decodeFromString<T>(fetchTmdbText(endpoint, query))
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
