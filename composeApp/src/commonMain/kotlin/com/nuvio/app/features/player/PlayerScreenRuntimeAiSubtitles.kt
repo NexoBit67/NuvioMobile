@@ -13,6 +13,7 @@ import com.nuvio.app.features.aisubtitles.AiSubtitleModels
 import com.nuvio.app.features.aisubtitles.AiSubtitlePreferencesRepository
 import com.nuvio.app.features.aisubtitles.AiTargetLanguage
 import com.nuvio.app.features.aisubtitles.AiTranslationClient
+import com.nuvio.app.features.aisubtitles.AiTranslationException
 import com.nuvio.app.features.aisubtitles.AiTranslationMode
 import com.nuvio.app.features.aisubtitles.AiTranslationRequest
 import com.nuvio.app.features.autosync.EmbeddedSubtitleCueStore
@@ -345,6 +346,7 @@ internal fun PlayerScreenRuntime.startAiSubtitleTranslation(plan: AiTranslationP
             if (translated.isNotEmpty()) publish()
 
             var consecutiveErrors = 0
+            var concurrency = AiBatchPlanner.MAX_CONCURRENCY
             while (isActive && stillSelected()) {
                 if (plan.isLiveEmbedded) {
                     val fresh = loadEmbeddedMobileCues((plan.source as AiSubtitleSource.BuiltIn).track)
@@ -377,29 +379,47 @@ internal fun PlayerScreenRuntime.startAiSubtitleTranslation(plan: AiTranslationP
                 }
                 publishStatus(running = true)
                 try {
-                    val lines = nextBatch!!.indices.map { cues[it].text }
-                    val context = nextBatch.contextIndices.map { cues[it].text }
-                    val result = mobileAiClient.translate(
-                        config,
-                        AiTranslationRequest(lines, context, plan.target, plan.source.languageHint, titleHint)
+                    val snapshot = cues
+                    AiBatchPlanner.translateNextGroup(
+                        batches = batches,
+                        concurrency = concurrency,
+                        translate = { batch ->
+                            val after = batch.indices.last() + 1
+                            val following = snapshot.subList(after, minOf(snapshot.size, after + AiBatchPlanner.CONTEXT_LINES))
+                            mobileAiClient.translate(
+                                config,
+                                AiTranslationRequest(
+                                    lines = batch.indices.map { snapshot[it].text },
+                                    contextLines = batch.contextIndices.map { snapshot[it].text },
+                                    targetLanguage = plan.target,
+                                    sourceLanguageHint = plan.source.languageHint,
+                                    titleHint = titleHint,
+                                    followingContext = following.map { it.text },
+                                )
+                            )
+                        },
+                        commit = { batch, lines ->
+                            if (!stillSelected()) throw CancellationException("Subtitle changed")
+                            batch.indices.forEachIndexed { i, cueIndex ->
+                                translated[snapshot[cueIndex].key] = lines[i].trim()
+                            }
+                            dirty = true
+                            publish()
+                            publishStatus(running = true)
+                            withContext(Dispatchers.Default) {
+                                runCatching { AiSubtitleCache.save(plan.cacheKey, plan.target.code, plan.modelId, translated) }
+                            }
+                        },
                     )
-                    nextBatch.indices.forEachIndexed { i, cueIndex ->
-                        val text = result.getOrNull(i)?.trim().orEmpty()
-                        translated[cues[cueIndex].key] = text.ifBlank { cues[cueIndex].text }
-                    }
                     consecutiveErrors = 0
-                    val cacheSnapshot = translated.toMap()
-                    withContext(Dispatchers.Default) {
-                        AiSubtitleCache.save(plan.cacheKey, plan.target.code, plan.modelId, cacheSnapshot)
-                    }
-                    if (!stillSelected()) break
-                    dirty = true
-                    publish()
-                    publishStatus(running = true)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    consecutiveErrors++
+                    // Back off to one request after a failed group, including provider rate limits.
+                    concurrency = 1
+                    val code = (e as? AiTranslationException)?.httpCode
+                    val permanent = code != null && code in 400..499 && code != 408 && code != 429
+                    consecutiveErrors = if (permanent) MAX_CONSECUTIVE_ERRORS else consecutiveErrors + 1
                     publishStatus(running = consecutiveErrors < MAX_CONSECUTIVE_ERRORS, error = e.message)
                     if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) break
                     delay(ERROR_BACKOFF_MS * consecutiveErrors)
